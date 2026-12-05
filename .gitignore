@@ -1,0 +1,5 @@
+# Archivos de sesión de RStudio / R
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata

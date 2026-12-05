@@ -1,0 +1,1420 @@
+NOTAS PARA EL INFORME FINAL
+Caso de estudio: Restauración bayesiana de imágenes
+(Archivo de trabajo: se va completando por actividad. Fuente de cada dato entre corchetes.)
+
+=====================================================================
+ACTIVIDAD 1. Representación de imágenes y ruido
+Código: punto1.R, utilities.R
+=====================================================================
+
+1.1 Grafo de la imagen
+- Imagen M x N = 128 x 128 -> P = 16 384 píxeles (vértices).
+- Vecindad de 4 vecinos (comparten un lado). Número de aristas:
+  |E| = M(N-1) + N(M-1) = 32 512. [grafo_grilla, nrow(g$E)]
+- Se construyen: lista de aristas E (cada arista una vez: vecino de abajo y
+  vecino derecho), matriz de adyacencia A dispersa (sparseMatrix, paquete
+  Matrix), grados d_i = suma de la fila i de A, D = diag(d), L = D - A.
+- N_i queda definido por las columnas j con A[i, j] = 1.
+- Propiedades verificadas de L: simétrica, filas suman 0.
+- Uso de matrices dispersas: A y L tienen como máximo 5 elementos no nulos por
+  fila de un total de 16 384 columnas -> almacenamiento O(P) en vez de O(P^2).
+- Verificación de grados [punto1.R, líneas 12-14]:
+    esquinas:    4 píxeles      con d_i = 2
+    bordes:      504 píxeles    con d_i = 3   (4 x 126)
+    interiores:  15 876 píxeles con d_i = 4   (126 x 126)
+    total:       4 + 504 + 15 876 = 16 384 = P
+
+1.2 Vectorización
+- Orden por columnas (column-major, convención de R): el píxel (r, c) ocupa
+  la posición i = (c - 1) M + r. Es el mismo orden usado para indexar el grafo.
+- img_a_vec / vec_a_img: matriz M x N <-> vector de longitud P.
+  Verificado que la ida y vuelta reproduce exactamente la imagen (stopifnot).
+
+1.3 Representación RGB
+- La imagen RGB es un arreglo M x N x 3. Se representa como una matriz
+  P x 3 (rgb_a_mat): la fila i es x_i = (R_i, G_i, B_i)^T y cada columna es un
+  canal vectorizado con el mismo orden de píxeles que la escala de grises.
+- Para el modelo RGB (actividad 4): el vector de longitud 3P coherente con
+  media 1_P ⊗ mu y Q = (I_P + lambda L) ⊗ Omega es el ordenado por píxel
+  (R_1, G_1, B_1, R_2, G_2, B_2, ...) = as.vector(t(Xm)).
+  El orden por canal (todo R, luego G, luego B) correspondería a
+  Omega ⊗ (I_P + lambda L). Mencionarlo al explicar la representación.
+
+1.4 Codificación de los datos
+- Binaria: archivo con 0 (silueta negra) y 1 (fondo blanco). Se transforma
+  x = 1 - 2 * valor: negro -> +1, blanco -> -1.
+- Escala de grises y RGB: intensidades en [0, 1] (readPNG ya normaliza).
+  La imagen RGB no tiene canal alfa (dim 128 x 128 x 3).
+
+1.5 Exploración descriptiva [salida de punto1.R]
+- Binaria: -1 (blanco, fondo) = 10 976 píxeles (67.0 %)
+           +1 (negro, silueta) = 5 408 píxeles (33.0 %)
+- Escala de grises (camera):
+    Mín 0.000 | Q1 0.137 | Mediana 0.596 | Media 0.506 | Q3 0.773 | Máx 1.000
+    Ocupa todo el rango [0, 1]; la media es menor que la mediana (cola
+    hacia valores oscuros: abrigo/trípode oscuros vs. cielo claro).
+- RGB (astronaut):
+             Mín   Q1     Mediana  Media  Q3     Máx
+    R        0     0.302  0.678    0.555  0.820  1
+    G        0     0.118  0.420    0.415  0.690  1
+    B        0     0.090  0.318    0.379  0.671  1
+    El canal R es el más intenso (tonos de piel y bandera).
+  Correlación entre canales:
+          R      G      B
+    R   1.000  0.838  0.724
+    G   0.838  1.000  0.962
+    B   0.724  0.962  1.000
+  -> Fuerte dependencia entre canales (en especial G-B): motiva una Omega no
+     diagonal en el GMRF multivariado.
+
+1.6 Ideas para la descripción de diferencias (redactar en el informe)
+- Binaria: un único estado discreto por píxel; la información está en la
+  forma (regiones grandes homogéneas y un borde). -> Modelo de Ising.
+- Escala de grises: un valor continuo por píxel; regiones suaves más bordes
+  marcados y texturas. -> GMRF univariado.
+- RGB: un vector de 3 intensidades por píxel, canales muy correlacionados;
+  el modelo debe capturar dependencia espacial y entre colores.
+  -> GMRF multivariado con producto de Kronecker.
+- Cantidad de datos: P (binaria y grises) frente a 3P (RGB).
+
+1.7 Pendientes / observaciones para esta sección
+- Las figuras de la carpeta figuras/ (fig1-fig4) fueron generadas por una
+  versión anterior del código; si se usan en el informe, el script final
+  debe volver a generarlas.
+- En el gráfico de densidades RGB usar from = 0, to = 1 y agregar leyenda
+  (opcional, mejora la presentación).
+
+=====================================================================
+ACTIVIDAD 2. Imagen binaria: modelo de Ising
+Código: punto2.R, utilities.R (contaminar_bin)
+=====================================================================
+
+2.0 Mecanismo de contaminación (rho0 = 0.10)
+- Cada píxel cambia de signo de forma independiente: Y_i = X_i^(0) * (1 - 2B_i),
+  con B_i ~ Bernoulli(rho0) iid. Así Y_i = -X_i^(0) con prob. rho0 y
+  Y_i = X_i^(0) con prob. 1 - rho0. [contaminar_bin]
+- Semilla: set.seed(2026) inmediatamente antes de contaminar.
+- Número de cambios ~ Bin(P, rho0): esperado 1 638.4, de 38.4.
+  Observado: 1 678 píxeles cambiados (proporción 0.1024), z ≈ 1.03,
+  consistente con el mecanismo.
+- Tabla original x contaminada:
+                      contaminada -1   contaminada +1
+    original -1 (fondo)      9 835          1 141     (tasa 0.104)
+    original +1 (silueta)      537          4 871     (tasa 0.099)
+  El ruido afecta por igual a ambos estados (no depende de x_i).
+- Visualmente: puntos negros dispersos sobre el fondo blanco y puntos
+  blancos dentro de la silueta; la forma del caballo sigue siendo
+  reconocible, pero los detalles finos (patas, orejas, cola) se degradan.
+- Recordatorio: la imagen original solo se usa para contaminar y medir
+  errores, nunca para elegir parámetros ni la realización del ruido.
+- Imagen contaminada guardada en datos/:
+    horse_contaminada_rho010.rds  -> vector y (±1, orden por columnas); es la
+                                     entrada del MCMC (readRDS).
+    horse_contaminada_rho010.png  -> solo para visualizar / figura del informe.
+  Verificado que ambos reproducen exactamente y (1 678 cambios).
+  Para rho0 = 0.05 y 0.20 se usará el mismo formato (rho005, rho020).
+
+2.1 Posterior conjunta y condicionales completas (desarrollo paso a paso)
+(Notación LaTeX lista para copiar al informe. Gamma con parametrización de
+tasa: E(beta) = a_beta / b_beta.)
+
+---------------------------------------------------------------------
+PASO 1. Verosimilitud
+---------------------------------------------------------------------
+1.1 Identidad para los indicadores. Como x_i, y_i \in \{-1,+1\}:
+    x_i y_i = +1 si y_i = x_i,   x_i y_i = -1 si y_i \neq x_i.
+  Por tanto
+    1(y_i = x_i) = \frac{1 + x_i y_i}{2},  \qquad  1(y_i \neq x_i) = \frac{1 - x_i y_i}{2}.
+
+1.2 Verosimilitud de un píxel. El modelo de observación se escribe en una
+  sola expresión:
+    p(y_i | x_i, \rho) = (1-\rho)^{1(y_i = x_i)} \, \rho^{1(y_i \neq x_i)}
+                       = (1-\rho)^{(1 + x_i y_i)/2} \, \rho^{(1 - x_i y_i)/2}.
+
+1.3 Verosimilitud conjunta. Los píxeles se contaminan de forma independiente
+  dado x, así que
+    p(y | x, \rho) = \prod_{i=1}^P (1-\rho)^{1(y_i = x_i)} \rho^{1(y_i \neq x_i)}
+                   = \rho^{\sum_i 1(y_i \neq x_i)} (1-\rho)^{\sum_i 1(y_i = x_i)}.
+  Definiendo el número de desacuerdos
+    n_d(x) = \sum_{i=1}^P 1(y_i \neq x_i) = \sum_{i=1}^P \frac{1 - x_i y_i}{2},
+  y usando \sum_i 1(y_i = x_i) = P - n_d(x):
+    p(y | x, \rho) = \rho^{n_d(x)} (1-\rho)^{P - n_d(x)}.            (1)
+
+1.4 Forma exponencial equivalente (se usa en el Paso 4). Separando los
+  exponentes de 1.2:
+    (1-\rho)^{1/2}(1-\rho)^{x_i y_i/2} \rho^{1/2} \rho^{-x_i y_i/2}
+      = [\rho(1-\rho)]^{1/2} \left(\frac{1-\rho}{\rho}\right)^{x_i y_i / 2}
+      = [\rho(1-\rho)]^{1/2} \exp\left\{\frac{x_i y_i}{2}\log\frac{1-\rho}{\rho}\right\}.
+  Definiendo
+    \gamma(\rho) = \frac12 \log\frac{1-\rho}{\rho},
+  queda
+    p(y_i | x_i, \rho) = [\rho(1-\rho)]^{1/2} \exp\{\gamma\, x_i y_i\}.   (2)
+  Comprobación: si x_i = y_i,
+    [\rho(1-\rho)]^{1/2} [(1-\rho)/\rho]^{1/2} = 1 - \rho;
+  si x_i \neq y_i,
+    [\rho(1-\rho)]^{1/2} [\rho/(1-\rho)]^{1/2} = \rho.  (correcto)
+  Signo: \gamma > 0 \iff (1-\rho)/\rho > 1 \iff \rho < 1/2. Por eso se trunca
+  la previa de rho en (0, 1/2): el dato siempre "empuja" a x_i hacia y_i. Si
+  se permitiera rho > 1/2 el modelo no sería identificable: (x, rho) y
+  (-x, 1 - rho) dan la misma verosimilitud y S(x) = S(-x).
+  Valor numérico: rho = 0.10 -> \gamma = \tfrac12 \log 9 = 1.0986.
+
+---------------------------------------------------------------------
+PASO 2. Distribuciones previas (con sus constantes)
+---------------------------------------------------------------------
+  p(x | \beta) = \frac{1}{Z(\beta)} \exp\{\beta S(x)\},
+     S(x) = \sum_{i \sim j} x_i x_j,
+     Z(\beta) = \sum_{x \in \{-1,+1\}^P} \exp\{\beta S(x)\}.
+  p(\beta) = \frac{b_\beta^{a_\beta}}{\Gamma(a_\beta)} \beta^{a_\beta - 1} e^{-b_\beta \beta},  \beta > 0.
+  p(\rho) = \frac{\rho^{a_\rho - 1}(1-\rho)^{b_\rho - 1}}{B(a_\rho, b_\rho)\, F_{a_\rho,b_\rho}(1/2)}\, 1(0 < \rho < 1/2),
+     donde F_{a,b} es la fda de la Beta(a, b) sin truncar; el factor
+     F(1/2) renormaliza la densidad a (0, 1/2).
+  Observaciones:
+  - Cada arista {i, j} se cuenta una sola vez en S(x): hay |E| = 32 512
+    términos, luego -|E| <= S(x) <= |E|, y
+    S(x) = |E| - 2 (número de aristas discordantes).
+  - Z(\beta) no depende de x pero sí de \beta.
+
+---------------------------------------------------------------------
+PASO 3. Posterior conjunta
+---------------------------------------------------------------------
+3.1 Teorema de Bayes con la estructura jerárquica del modelo:
+    - y depende de los parámetros solo a través de (x, rho):
+      p(y | x, beta, rho) = p(y | x, rho);
+    - x depende solo de beta: p(x | beta, rho) = p(x | beta);
+    - beta y rho son independientes a priori: p(beta, rho) = p(beta) p(rho).
+  Entonces
+    p(x, \beta, \rho | y) = \frac{p(y | x, \rho)\, p(x | \beta)\, p(\beta)\, p(\rho)}{p(y)}.
+
+3.2 Sustitución de (1) y del Paso 2:
+    p(x, \beta, \rho | y) = \frac{1}{p(y)}
+       \rho^{n_d(x)} (1-\rho)^{P - n_d(x)}
+       \cdot \frac{e^{\beta S(x)}}{Z(\beta)}
+       \cdot \frac{b_\beta^{a_\beta}}{\Gamma(a_\beta)} \beta^{a_\beta - 1} e^{-b_\beta \beta}
+       \cdot \frac{\rho^{a_\rho - 1}(1-\rho)^{b_\rho - 1}}{B(a_\rho, b_\rho) F(1/2)} 1(0<\rho<1/2).
+
+3.3 Se eliminan las constantes que no dependen de (x, beta, rho):
+  p(y), b^a/\Gamma(a), B(a_\rho,b_\rho), F(1/2). Z(beta) SE CONSERVA porque
+  depende de beta. Agrupando las potencias de rho:
+    p(x, \beta, \rho | y) \propto
+       \rho^{n_d(x) + a_\rho - 1} (1-\rho)^{P - n_d(x) + b_\rho - 1}
+       \frac{\exp\{\beta S(x)\}}{Z(\beta)} \beta^{a_\beta - 1} e^{-b_\beta \beta},
+    con x \in \{-1,+1\}^P,\ \beta > 0,\ 0 < \rho < 1/2.                (3)
+
+3.4 La posterior es propia: p(x | beta) <= 1 por ser una probabilidad, así
+  que para cada uno de los 2^P valores de x, (3) está acotada por
+  \rho^{a_\rho - 1}(1-\rho)^{b_\rho - 1} \beta^{a_\beta-1} e^{-b_\beta\beta}, que es integrable.
+
+---------------------------------------------------------------------
+PASO 4. Condicional completa de X_i
+---------------------------------------------------------------------
+4.1 Por definición,
+    p(x_i | x_{-i}, \beta, \rho, y) = \frac{p(x, \beta, \rho | y)}{p(x_{-i}, \beta, \rho | y)}
+                                    \propto p(x, \beta, \rho | y)
+  vista como función de x_i únicamente (el denominador no depende de x_i).
+
+4.2 Descomposición de S(x). Las aristas se separan en las que contienen a i
+  y las que no:
+    S(x) = \sum_{j \in N_i} x_i x_j + \sum_{k \sim l,\ k,l \neq i} x_k x_l
+         = x_i s_i + S_{-i}(x_{-i}),    s_i = \sum_{j \in N_i} x_j.
+  Valores posibles de s_i: interiores {-4,-2,0,2,4}; bordes {-3,-1,1,3};
+  esquinas {-2,0,2}.
+
+4.3 Descomposición de la verosimilitud con (2):
+    p(y | x, \rho) = \prod_k [\rho(1-\rho)]^{1/2} e^{\gamma x_k y_k}
+                   = [\rho(1-\rho)]^{P/2} e^{\gamma x_i y_i} \prod_{k \neq i} e^{\gamma x_k y_k}.
+
+4.4 Sustituyendo en (3) y descartando todo factor que no contenga x_i
+  (Z(beta), las previas de beta y rho, e^{\beta S_{-i}}, los términos k \neq i):
+    p(x_i | \cdot) \propto \exp\{\beta x_i s_i\} \exp\{\gamma x_i y_i\}
+                   = \exp\{x_i \eta_i\},   \eta_i = \beta s_i + \gamma y_i.
+
+4.5 Normalización sobre los dos valores x_i \in \{-1,+1\}:
+    \Pr(X_i = +1 | \cdot) = \frac{e^{\eta_i}}{e^{\eta_i} + e^{-\eta_i}}
+                          = \frac{1}{1 + e^{-2\eta_i}}
+                          = \frac{1}{1 + \exp\{-2(\beta s_i + \gamma y_i)\}},
+    \Pr(X_i = -1 | \cdot) = 1 - \Pr(X_i = +1 | \cdot).
+  Distribución conocida: Bernoulli en {-1,+1} con probabilidad logística
+  (equivalentemente, E(X_i | \cdot) = \tanh(\eta_i)).
+  Forma equivalente sin gamma (útil al programar):
+    \Pr(X_i = x | \cdot) \propto e^{\beta x s_i} (1-\rho)^{1(x = y_i)} \rho^{1(x \neq y_i)}.
+
+4.6 Por qué depende solo de N_i y de y_i:
+  (i) S(x) es suma de interacciones entre pares de vecinos: x_i solo aparece
+      junto a x_j con j \in N_i (Paso 4.2). Por tanto
+      p(x_i | x_{-i}, \cdot) = p(x_i | x_{N_i}, \cdot): propiedad de Markov.
+  (ii) La verosimilitud factoriza por píxel (Paso 4.3): de los datos solo
+      entra y_i.
+  (iii) Z(beta) no depende de x y se cancela al normalizar.
+
+4.7 Interpretación y umbrales. \eta_i suma la evidencia de los vecinos
+  (\beta s_i) y la del dato (\gamma y_i). El píxel se inclina a contradecir su
+  observación cuando y_i \eta_i < 0, es decir, cuando los vecinos se oponen
+  a y_i y \beta |s_i| > \gamma, o sea \beta > \gamma / |s_i|.
+  Con rho = 0.10 (\gamma = 1.0986):
+    |s_i| = 4 (4 vecinos en contra):      \beta > 1.0986/4 = 0.275
+    |s_i| = 2 (3 en contra y 1 a favor):  \beta > 1.0986/2 = 0.549
+    |s_i| = 0 (empate):                   nunca; decide el dato.
+  Consecuencia: beta grande corrige ruido aislado (regiones homogéneas),
+  pero también puede borrar detalles finos de 1-2 píxeles (bordes, patas).
+
+4.8 Condicional conjunta de la imagen. Multiplicando sobre todos los píxeles:
+    p(x | \beta, \rho, y) \propto \exp\{\beta S(x) + \gamma \sum_i y_i x_i\}:
+  un Ising con campo externo \gamma y_i. El Gibbs por píxel recorre esta
+  distribución actualizando un x_i a la vez con 4.5.
+
+---------------------------------------------------------------------
+PASO 5. Condicional completa de rho
+---------------------------------------------------------------------
+5.1 De (3), conservando solo los factores con rho:
+    p(\rho | x, \beta, y) \propto \rho^{a_\rho + n_d(x) - 1}(1-\rho)^{b_\rho + P - n_d(x) - 1}\, 1(0<\rho<1/2).
+5.2 Es el núcleo de una Beta(a_\rho + n_d(x),\ b_\rho + P - n_d(x)) restringida
+  a (0, 1/2). Distribución conocida: Beta truncada. Su densidad normalizada es
+    p(\rho | \cdot) = \frac{\rho^{a'-1}(1-\rho)^{b'-1}}{B(a',b') F_{a',b'}(1/2)} 1(0<\rho<1/2),
+    a' = a_\rho + n_d(x),\ b' = b_\rho + P - n_d(x).
+5.3 Muestreo exacto por inversión. La fda truncada es
+    G(\rho) = F_{a',b'}(\rho) / F_{a',b'}(1/2),\ 0 < \rho < 1/2.
+  Igualando G(\rho) = u con u ~ U(0,1):
+    \rho = F_{a',b'}^{-1}\{u \cdot F_{a',b'}(1/2)\}       (qbeta / pbeta en R).
+5.4 No depende de beta: dado x, rho solo "ve" los desacuerdos entre x y y.
+  Interpretación: E(\rho | \cdot) \approx (a_\rho + n_d)/(a_\rho + b_\rho + P);
+  con P = 16 384 la previa pesa poco y rho es aproximadamente la proporción
+  de píxeles de x que difieren de y. Como n_d/P está lejos de 1/2,
+  F(1/2) es prácticamente 1 y la truncación casi no actúa.
+
+---------------------------------------------------------------------
+PASO 6. Condicional completa de beta
+---------------------------------------------------------------------
+6.1 De (3), conservando solo los factores con beta:
+    p(\beta | x, \rho, y) \propto \beta^{a_\beta - 1} e^{-b_\beta \beta} \frac{\exp\{\beta S(x)\}}{Z(\beta)},\ \beta > 0.
+  No aparecen y ni rho: dado x, beta es condicionalmente independiente de
+  (y, rho), porque y depende de beta solo a través de x.
+6.2 No es una distribución conocida, por el factor 1/Z(\beta).
+6.3 Dificultades que introduce Z(beta):
+  (a) Es una suma sobre 2^P configuraciones:
+      2^{16384} = 10^{16384 \log_{10} 2} \approx 10^{4932}. Incalculable de forma
+      exacta; no hay fórmula cerrada para una grilla finita con fronteras.
+  (b) Un Metropolis-Hastings directo con propuesta simétrica aceptaría con
+        \frac{p(\beta^*)}{p(\beta)} \exp\{(\beta^* - \beta) S(x)\} \frac{Z(\beta)}{Z(\beta^*)},
+      y el cociente Z(\beta)/Z(\beta^*) es desconocido. Esta posterior se
+      llama "doblemente intratable" (Murray et al., 2006).
+  (c) Omitir Z(beta) es un error: el núcleo restante
+        \beta^{a_\beta - 1} \exp\{-(b_\beta - S(x))\beta\}
+      solo es integrable si b_\beta > S(x). En una imagen con regiones
+      homogéneas S(x) es grande y positivo (cercano a |E| = 32 512), así que la
+      "posterior" sería impropia y beta crecería sin límite.
+  (d) Papel de Z(beta). Derivando:
+        \frac{d}{d\beta}\log Z(\beta) = \frac{\sum_x S(x) e^{\beta S(x)}}{Z(\beta)} = E_\beta[S(X)],
+        \frac{d^2}{d\beta^2}\log Z(\beta) = \mathrm{Var}_\beta[S(X)] > 0,
+      así que log Z es convexa. La ecuación de la moda condicional es
+        \frac{a_\beta - 1}{\beta} - b_\beta + S(x) - E_\beta[S(X)] = 0:
+      beta se ajusta para que la concordancia esperada bajo el Ising,
+      E_beta[S(X)], iguale la observada S(x) (método de momentos más la
+      previa). Ese término lo aporta Z(beta) y se pierde si se omite.
+  (e) Solución (punto 2): algoritmo de intercambio. Se simula una imagen
+      auxiliar x* ~ p(. | beta*) para que el cociente Z(\beta)/Z(\beta^*) se
+      cancele (Møller et al., 2006; Murray et al., 2006).
+  (f) Nota: el Ising 2D presenta transición de fase en
+      \beta_c = \tfrac12 \log(1 + \sqrt2) \approx 0.4407 (Onsager, 1944). Para
+      beta cercano o mayor que beta_c el Gibbs mezcla lento, lo que importará
+      al escoger K y evaluar convergencia.
+
+---------------------------------------------------------------------
+Resumen de condicionales completas
+---------------------------------------------------------------------
+  X_i | resto  ~ Bernoulli en ±1, Pr(+1) = 1/(1 + exp{-2(beta s_i + gamma y_i)})  (conocida)
+  rho | resto  ~ Beta(a_rho + n_d, b_rho + P - n_d) truncada en (0, 1/2)          (conocida)
+  beta | resto ∝ beta^{a-1} e^{-b beta} e^{beta S(x)} / Z(beta)                  (no estándar)
+
+Referencias para citar (APA):
+  Møller, J., Pettitt, A. N., Reeves, R., & Berthelsen, K. K. (2006). An
+    efficient Markov chain Monte Carlo method for distributions with
+    intractable normalising constants. Biometrika, 93(2), 451-458.
+  Murray, I., Ghahramani, Z., & MacKay, D. J. C. (2006). MCMC for
+    doubly-intractable distributions. Proceedings of the 22nd Conference on
+    Uncertainty in Artificial Intelligence (UAI), 359-366.
+  Onsager, L. (1944). Crystal statistics. I. A two-dimensional model with an
+    order-disorder transition. Physical Review, 65(3-4), 117-149.
+
+Verificación numérica de las derivaciones (grilla 3 x 3, 2^9 = 512
+configuraciones, Z(beta) exacto por fuerza bruta; beta = 0.6, rho = 0.15):
+  - Forma exponencial (2) de la verosimilitud: coincide exactamente.
+  - Condicional de X_i (píxel central) frente a la posterior calculada por
+    fuerza bruta, para las 256 configuraciones de x_{-i}: error máx 2.2e-16.
+  - d/dbeta log Z(beta) por diferencias finitas = 8.502575 = E_beta[S(X)].
+  - Beta(3, 4) truncada por inversión: todas las muestras < 1/2; media
+    simulada 0.3264 frente a la exacta 0.3265.
+  - Valores citados: gamma(0.10) = 1.0986; umbrales 0.2747 y 0.5493;
+    log10(2^16384) = 4932.08; beta_c = 0.4407.
+
+2.2 Algoritmo MCMC: Gibbs + algoritmo de intercambio aproximado
+Código: utilities.R (ising_prep, S_ising, barrido_gibbs, mcmc_ising, ess, rhat,
+correr_cadenas), punto2.R (sección "Punto 2"). Resultados: datos/mcmc_ising_rho010.rds.
+Figura: figuras/ising_convergencia_rho010.pdf.
+
+---------------------------------------------------------------------
+PASO 1. Esquema de una iteración t
+---------------------------------------------------------------------
+  Dado (x^{(t-1)}, \rho^{(t-1)}, \beta^{(t-1)}):
+  1. x^{(t)}: un barrido de Gibbs bajo p(x | \beta^{(t-1)}, \rho^{(t-1)}, y), con la
+     condicional 4.5 de la sección 2.1.
+  2. \rho^{(t)} | x^{(t)}, y ~ Beta(a_\rho + n_d, b_\rho + P - n_d) truncada en (0, 1/2),
+     por inversión (Paso 5.3 de 2.1).
+  3. \beta^{(t)}: un paso del algoritmo de intercambio aproximado (Paso 3 abajo).
+  Después del calentamiento se acumula 1(x_i^{(t)} = +1) para estimar
+  \pi_i = Pr(X_i = +1 | y) (punto 3) sin guardar las 7 000 imágenes.
+
+---------------------------------------------------------------------
+PASO 2. Gibbs por tablero de ajedrez (actualización de x)
+---------------------------------------------------------------------
+2.1 Se colorean los píxeles como un tablero: "negro" si r + c es par y
+  "blanco" si es impar. Con la vecindad de 4 vecinos, los vecinos de un
+  píxel negro son todos blancos y viceversa: toda arista une un negro y un
+  blanco.
+2.2 Consecuencia: dado x_blancos, la condicional de x_negros factoriza
+    p(x_negros | x_blancos, \beta, \rho, y) = \prod_{i negro} p(x_i | x_{N_i}, \beta, \rho, y),
+  porque cada x_i negro solo depende de vecinos blancos (fijos) y de y_i.
+  Así los 8 192 píxeles negros se muestrean simultáneamente y de forma
+  exacta, y luego los 8 192 blancos. Es un Gibbs por bloques de dos bloques,
+  con la misma distribución estacionaria que el barrido píxel a píxel
+  (barrido sistemático en el orden "primero negros, luego blancos").
+2.3 Sumas de vecinos: s_negros = A_{negros,\cdot} x (producto matriz dispersa
+  por vector, submatrices precalculadas).
+2.4 Tabla de probabilidades: \eta_i = \beta s_i + \gamma y_i solo toma 18 valores
+  (s_i \in \{-4,\dots,4\}, y_i = \pm 1), así que Pr(X_i = +1 | \cdot) se calcula una vez por
+  barrido en una tabla de 18 entradas y se indexa con s_i + 5 + 9\cdot 1(y_i = +1).
+  Esto evita 16 384 exponenciales por barrido.
+2.5 Cálculo de S(x): como cada arista tiene exactamente un extremo negro,
+    S(x) = \sum_{i negro} x_i s_i,
+  reutilizando el producto disperso de 2.3.
+2.6 Validación: en una grilla 3 x 4 (4 096 configuraciones) el Gibbs por
+  tablero (2·10^5 barridos) reproduce las \pi_i exactas (error máx 0.003) y
+  E[S(X)] (9.341 vs 9.332 con datos; 10.215 vs 10.225 sin datos).
+2.7 Rendimiento (128 x 128): un barrido cuesta ~1 ms, frente a 44 ms con el
+  Gibbs píxel a píxel en un bucle de R: 44 veces más rápido. Con el método
+  ingenuo cada cadena de 8 000 iteraciones con K = 30 tomaría unas 3 horas;
+  con el vectorizado, unos 5 minutos.
+
+---------------------------------------------------------------------
+PASO 3. Algoritmo de intercambio (exchange) para beta
+---------------------------------------------------------------------
+3.1 Distribución aumentada (Murray et al., 2006). Se introduce una propuesta
+  \beta^* y una imagen auxiliar x^* con densidad conjunta
+    \pi(\beta, \beta^*, x^* | x) \propto p(\beta)\, p(x | \beta)\; q(\beta^* | \beta)\; p(x^* | \beta^*),
+  cuyo marginal en \beta es la condicional deseada p(\beta | x) \propto p(\beta) p(x | \beta).
+3.2 Movimiento: intercambiar \beta y \beta^*. Su probabilidad de aceptación MH es
+    \alpha = \min\left\{1, \frac{p(\beta^*)\, p(x|\beta^*)\, q(\beta|\beta^*)\, p(x^*|\beta)}
+                                 {p(\beta)\, p(x|\beta)\, q(\beta^*|\beta)\, p(x^*|\beta^*)}\right\}.
+3.3 Sustitución de p(x | \beta) = e^{\beta S(x)} / Z(\beta):
+    \frac{p(x | \beta^*)}{p(x | \beta)} = e^{(\beta^* - \beta) S(x)} \frac{Z(\beta)}{Z(\beta^*)},
+    \qquad
+    \frac{p(x^* | \beta)}{p(x^* | \beta^*)} = e^{(\beta - \beta^*) S(x^*)} \frac{Z(\beta^*)}{Z(\beta)}.
+  Al multiplicar, Z(\beta)/Z(\beta^*) \cdot Z(\beta^*)/Z(\beta) = 1: las constantes se
+  cancelan. La propuesta normal es simétrica, q(\beta|\beta^*) = q(\beta^*|\beta),
+  y también se cancela. Queda
+    \alpha = \min\left\{1, \frac{p(\beta^*)}{p(\beta)} \exp\left[(\beta^* - \beta)\{S(x) - S(x^*)\}\right]\right\},
+  la expresión del enunciado. Por eso no hace falta calcular Z(beta): la
+  imagen auxiliar x^* simulada con \beta^* "aporta" el cociente de constantes
+  que falta.
+3.4 Propuestas \beta^* \le 0: p(\beta^*) = 0 bajo la previa Gamma, luego \alpha = 0;
+  rechazarlas directamente (sin simular x^*) es equivalente y ahorra K barridos.
+3.5 Por qué K finito da una aproximación. La cancelación de 3.3 exige que
+  x^* sea una muestra EXACTA de p(\cdot | \beta^*). Con K barridos de Gibbs desde un
+  estado inicial x^{(0)} se obtiene x^* ~ P_{\beta^*}^K(x^{(0)}, \cdot), donde P es el
+  núcleo de Gibbs; esta distribución solo converge a p(\cdot | \beta^*) cuando
+  K \to \infty. Para K finito los Z no se cancelan exactamente y la cadena no
+  tiene a p(\beta | x) como distribución estacionaria exacta: el sesgo
+  disminuye al crecer K. El muestreo exacto (p. ej., coupling from the past)
+  es inviable aquí: para \beta > \beta_c el Gibbs necesita un número de barridos
+  que crece exponencialmente con el tamaño de la imagen para invertir la
+  magnetización.
+3.6 Inicio de la cadena auxiliar: x^* arranca en el x actual. Justificación:
+  x es una imagen "típica" para valores de beta cercanos a los de la
+  posterior, de modo que pocos barridos bastan para el equilibrio local, y
+  S(x) y S(x^*) quedan positivamente correlacionados, lo que reduce el ruido
+  del cociente de aceptación.
+
+---------------------------------------------------------------------
+PASO 4. Hiperparámetros (fijados antes de ver resultados; nunca con la original)
+---------------------------------------------------------------------
+4.1 \beta ~ G(3, 4) (tasa): media 0.75, mediana 0.67, IC 95% previo (0.16, 1.81).
+  - Pone masa a ambos lados de la transición de fase \beta_c = 0.4407: no
+    excluye a priori ni imágenes desordenadas ni muy ordenadas.
+  - Excluye en la práctica \beta \approx 0 (sin dependencia espacial, contrario a
+    lo que se espera de una imagen) y \beta > 2 (imágenes "congeladas"),
+    región en que el Gibbs prácticamente no se mueve y la cadena se
+    estancaría: esto favorece la convergencia desde valores iniciales malos.
+  - Con |E| = 32 512 aristas la información de los datos domina: la
+    desviación posterior (0.011) es unas 40 veces menor que la previa (0.43).
+4.2 \rho ~ Beta(1, 1) truncada en (0, 1/2), es decir, U(0, 1/2): cualquier nivel
+  de ruido identificable es igualmente plausible a priori. Con P = 16 384
+  píxeles la previa es irrelevante (aporta el equivalente a 2 píxeles
+  frente a 16 384).
+
+---------------------------------------------------------------------
+PASO 5. Calibración de K y delta (corridas piloto sobre y, no sobre la original)
+---------------------------------------------------------------------
+5.1 Elección de K. Desde una imagen x de la piloto se corrieron 20 cadenas
+  auxiliares por cada beta y se promedió S(x^*) según el número de barridos:
+    beta   K=0    K=5    K=10   K=20   K=30   K=50   K=100  K=200  K=400
+    0.50   28422  26584  26352  26503  26498  26631  26869  26994  27112
+    0.54   28422  27741  27799  27910  28067  28158  28357  28576  28678
+    0.58   28422  28668  28772  28943  29056  29223  29374  29532  29693
+  Se observan dos escalas de tiempo: (i) equilibrio local en 5-10 barridos
+  (fluctuaciones de píxeles aislados) y (ii) una deriva lenta que no se
+  estabiliza ni en 400 barridos (crecimiento de dominios cuando beta > beta_c,
+  cuya escala de tiempo es del orden de miles de barridos). Se eligió K = 30:
+  supera con margen el equilibrio local (3 veces) y mantiene el costo en
+  ~36 ms por iteración. La deriva restante es el sesgo de la aproximación.
+5.2 Sensibilidad a K (una cadena de 3 000 iteraciones, 500 de calentamiento):
+           media beta   media rho   aceptación   s/iteración
+    K=10     0.637        0.0948      0.375         0.014
+    K=30     0.556        0.0867      0.271         0.036
+    K=100    0.528        0.0825      0.241         0.112
+  Al crecer K, x^* tiene mayor S, y beta baja para que la concordancia
+  esperada iguale la observada. Referencia teórica (Onsager, 1944, red
+  infinita): la energía por arista u(beta) = E_beta[x_i x_j] vale 0.873 en
+  beta = 0.50 y 0.918 en 0.54; igualando u(beta) a S(x)/|E| = 0.867 se obtiene
+  beta \approx 0.50, el valor hacia el que tendería el algoritmo exacto
+  (K \to \infty). K = 30 es un compromiso costo-sesgo; el sesgo se reporta como
+  limitación. (Importante: K no se escogió mirando el error frente a la
+  imagen original.)
+5.3 Elección de delta. Con K = 30 (2 700 iteraciones tras 300 de calentamiento):
+    delta   aceptación   ESS(beta)
+    0.02      0.273        75.7
+    0.03      0.196        56.2
+    0.04      0.154        34.5
+    0.05      0.121        37.2
+    0.07      0.084        24.3
+  (y en corridas de 1 200: delta = 0.005 -> 66.5%, 0.01 -> 48.1%, 0.015 -> 35.0%,
+  con ESS similar ~20-24). Se eligió delta = 0.02 (delta^2 = 4·10^{-4}): máximo
+  ESS y aceptación de ~27%, cerca del rango recomendado para paseos aleatorios
+  (Roberts y Rosenthal, 2001). La desviación posterior de beta (~0.011) hace
+  que delta ≈ 2 sd posterior.
+5.4 Hallazgo sobre la mezcla: con beta y rho fijos, S(x) bajo Gibbs tiene ESS
+  = 998 de 1 800 barridos (mezcla rápida). El cuello de botella es beta: el
+  ruido de x^* en el cociente de intercambio limita la aceptación, y beta y
+  S(x) se arrastran mutuamente.
+
+---------------------------------------------------------------------
+PASO 6. Condiciones de ejecución
+---------------------------------------------------------------------
+  - 3 cadenas, 8 000 iteraciones cada una, 1 000 de calentamiento -> 21 000
+    iteraciones retenidas. Sin adelgazamiento (thinning): se usan todas.
+  - Valores iniciales dispersos:
+      c1: beta = 0.20, rho = 0.30, x = y               (semilla 101)
+      c2: beta = 0.60, rho = 0.10, x = y               (semilla 102)
+      c3: beta = 1.20, rho = 0.02, x = ruido uniforme  (semilla 103; x0 con set.seed(2027))
+    c1 parte por debajo de beta_c, c3 muy por encima y con una imagen sin
+    estructura.
+  - Cadenas en paralelo (paquete parallel), cada una con su semilla: el
+    resultado es idéntico corriéndolas en serie.
+  - Tiempo: ~0.036 s por iteración; ~5 min las 3 cadenas en paralelo (más
+    las de sensibilidad), 339 s en total.
+  - Los resultados se guardan en datos/mcmc_ising_rho010.rds; al volver a
+    ejecutar punto2.R se cargan sin repetir el MCMC (borrar el archivo para
+    recalcular).
+
+---------------------------------------------------------------------
+PASO 7. Convergencia y tasa de aceptación (rho0 = 0.10)
+---------------------------------------------------------------------
+  Diagnósticos con las 3 cadenas tras el calentamiento (implementación propia:
+  ESS con la secuencia inicial monótona de Geyer, 1992; R-hat de cadenas
+  divididas, Gelman et al., 2013):
+              media      de       ESS     R-hat
+    beta      0.5562   0.0111     494     1.004
+    rho       0.0867   0.0030    1633     1.001
+    S(x)     28 514    232        650     1.003
+  - R-hat < 1.01 en todos los casos: las tres cadenas, pese a los inicios
+    dispersos, muestrean la misma distribución.
+  - Iteración en que cada cadena entra a la región posterior
+    (beta en [0.53, 0.59]): c1 = 60, c2 = 6, c3 = 91. Para rho en [0.08, 0.095]:
+    40, 1, 68. El calentamiento de 1 000 iteraciones es más de 10 veces lo
+    necesario.
+  - Tasa de aceptación de beta: 27.5%, 27.1% y 27.7% (c1, c2, c3).
+  - ESS de beta ~160-170 por cadena (de 7 000): tiempo de autocorrelación
+    integrado ~43 iteraciones; la ACF de beta cae a ~0 hacia el rezago 80.
+    rho mezcla mejor (ESS 1 633) porque se muestrea exactamente de su
+    condicional.
+  - Trazas: sin tendencias tras el calentamiento, las tres cadenas se
+    superponen (figura ising_convergencia_rho010.pdf).
+  - IC 95% de beta (3 cadenas): (0.536, 0.579).
+
+Referencias adicionales (APA):
+  Gelman, A., Carlin, J. B., Stern, H. S., Dunson, D. B., Vehtari, A., &
+    Rubin, D. B. (2013). Bayesian data analysis (3rd ed.). CRC Press.
+  Geyer, C. J. (1992). Practical Markov chain Monte Carlo. Statistical
+    Science, 7(4), 473-483.
+  Roberts, G. O., & Rosenthal, J. S. (2001). Optimal scaling for various
+    Metropolis-Hastings algorithms. Statistical Science, 16(4), 351-367.
+
+2.3 Posteriores de beta y rho, probabilidades pi_i y restauración (rho0 = 0.10)
+Código: punto2.R (sección "Punto 3"), utilities.R (mostrar_mapa).
+Figuras: figuras/ising_posteriores_rho010.pdf, figuras/ising_restauracion_rho010.pdf.
+Datos: datos/ising_restaurada_rho010.rds (pi y x_hat).
+
+---------------------------------------------------------------------
+PASO 1. Estimadores Monte Carlo
+---------------------------------------------------------------------
+  Con las T = 3 x 7 000 = 21 000 iteraciones retenidas (3 cadenas sin
+  calentamiento), cualquier esperanza posterior se estima con el promedio:
+    E[h(\theta) | y] \approx \frac{1}{T}\sum_{t=1}^T h(\theta^{(t)}).
+  - Media posterior de beta: h = \beta; de rho: h = \rho.
+  - Intervalos de credibilidad del 95%: cuantiles 2.5% y 97.5% de las muestras.
+  - Probabilidad de cada píxel:
+      \hat\pi_i = \frac{1}{T}\sum_{t=1}^T 1(x_i^{(t)} = +1) \approx \Pr(X_i = +1 | y),
+    que es el estimador anterior con h = 1(x_i = +1). En el código se
+    acumulan las indicadoras durante la cadena (no se guardan las imágenes) y
+    se promedian las 3 cadenas (mismo número de iteraciones cada una).
+
+---------------------------------------------------------------------
+PASO 2. Distribuciones posteriores de beta y rho
+---------------------------------------------------------------------
+            media    de      mediana   IC 95%
+    beta    0.5562   0.0111  0.5561    (0.5357, 0.5790)
+    rho     0.0867   0.0030  0.0867    (0.0808, 0.0926)
+  - Ambas posteriores son unimodales y aproximadamente simétricas (casi
+    normales), muy concentradas respecto a sus previas: G(3, 4) tiene de 0.43
+    y U(0, 1/2) tiene de 0.14. Los datos dominan.
+  - beta está por encima de beta_c = 0.4407: la posterior favorece la fase
+    "ordenada" del Ising, coherente con una imagen de regiones grandes y
+    homogéneas.
+  - Correlación posterior entre beta y rho: 0.49. Interpretación: con beta
+    mayor la imagen x se suaviza más, más píxeles de x difieren de y (n_d
+    crece) y, por la condicional Beta(a + n_d, b + P - n_d), rho crece.
+  - (Recordar el sesgo por K finito, sección 2.2, Paso 5.2: con K mayor la
+    media de beta baja hacia ~0.50-0.53 y rho hacia ~0.082.)
+
+---------------------------------------------------------------------
+PASO 3. Regla de restauración (por qué "el estado más probable")
+---------------------------------------------------------------------
+  Se busca la imagen \hat x que minimiza el número esperado de píxeles mal
+  clasificados (pérdida de Hamming):
+    E\left[\sum_i 1(\hat x_i \neq X_i) \,\middle|\, y\right]
+      = \sum_i \left[1(\hat x_i = +1)(1 - \pi_i) + 1(\hat x_i = -1)\pi_i\right].
+  La suma se separa por píxel, así que se minimiza cada término por
+  separado: conviene \hat x_i = +1 si 1 - \pi_i < \pi_i, es decir,
+    \hat x_i = +1 si \pi_i > 1/2,   \hat x_i = -1 si \pi_i < 1/2.
+  Es el estimador de moda posterior marginal (MPM, "maximizer of posterior
+  marginals"). No es lo mismo que la moda conjunta (MAP) de p(x | y), que
+  minimiza la pérdida 0-1 sobre toda la imagen. Empates (\pi_i = 0.5): 0.
+
+---------------------------------------------------------------------
+PASO 4. Resultados de la restauración (sin usar la original)
+---------------------------------------------------------------------
+  - Precisión Monte Carlo de \hat\pi_i: diferencia máxima entre las \pi_i de
+    cada cadena y el promedio = 0.022 (los mapas de las 3 cadenas coinciden).
+  - Píxeles que la restauración cambió respecto a y: 1 543 (9.4%):
+      479 pasaron de -1 a +1 (puntos blancos dentro de la silueta) y
+      1 064 de +1 a -1 (puntos negros en el fondo).
+  - Imagen restaurada: 5 427 píxeles +1 (negro) y 10 957 píxeles -1 (blanco).
+  - Distribución de \hat\pi_i:
+      [0, 0.01]  9 014    (0.01, 0.1]  764    (0.1, 0.5]  1 179
+      (0.5, 0.9]   599    (0.9, 0.99]  616    (0.99, 1]  4 212
+    El 81% de los píxeles tiene \pi_i < 0.01 o > 0.99 (certeza casi total).
+  - Píxeles con incertidumbre apreciable (0.1 < \pi_i < 0.9): 1 778 (10.9%).
+    * 1 543 son exactamente los píxeles corregidos (donde y_i contradice a
+      sus vecinos): la probabilidad media del estado elegido en ellos es
+      0.83. Es decir, la cadena "cree" la corrección, pero en ~17% de las
+      iteraciones el píxel vuelve al valor observado.
+    * Solo 269 están en el borde de la silueta (algún vecino de \hat x con
+      estado distinto).
+    Interpretación: con beta ~ 0.56 y gamma(rho) = \tfrac12\log\{(1-\rho)/\rho\} \approx 1.19,
+    un píxel con los 4 vecinos en contra de su observación tiene
+    Pr(corregirse) = 1/(1 + e^{-2(4\beta - \gamma)}) \approx 0.89: la evidencia espacial
+    gana, pero no con certeza absoluta, y por eso esos píxeles aparecen
+    como inciertos en el mapa.
+  - Visualmente: la restaurada elimina casi todo el ruido aislado; quedan
+    algunos grupos pequeños de 2-4 píxeles en el fondo (ruido agrupado que
+    el modelo interpreta como estructura) y algunas irregularidades en la
+    cola y las patas, donde las estructuras tienen 2-4 píxeles de ancho.
+    El mapa de \pi_i es casi binario: amarillo (pi ~ 1) en la silueta,
+    morado (pi ~ 0) en el fondo, con puntos intermedios en las posiciones
+    del ruido y a lo largo de los bordes finos.
+  (La comparación con la original va en el punto 4.)
+
+2.4 Comparación con la original (rho0 = 0.10)
+Código: punto2.R (sección "Punto 4"), utilities.R (pi_beta_fijo).
+Figuras: figuras/ising_comparacion_rho010.pdf (original, contaminada, restaurada,
+mapa de errores), figuras/ising_efecto_beta_rho010.pdf.
+Datos: datos/ising_beta_fijo_rho010.rds.
+La imagen original se usa aquí SOLO para evaluar; ningún parámetro se eligió
+con ella (el análisis con beta fijo es de sensibilidad, no de selección).
+
+---------------------------------------------------------------------
+PASO 1. Medidas de evaluación
+---------------------------------------------------------------------
+  Proporción de píxeles correctamente recuperados:
+    \mathrm{acierto}(\hat x) = \frac{1}{P}\sum_{i=1}^P 1(\hat x_i = x_i^{(0)}).
+  Para separar bordes y regiones homogéneas se define el borde de la
+  original como los píxeles con al menos un vecino de estado distinto:
+    B = \{ i : \exists j \in N_i,\ x_j^{(0)} \neq x_i^{(0)} \}
+      = \{ i : (A x^{(0)})_i \neq d_i x_i^{(0)} \}
+  (franja de 1 píxel a cada lado del contorno): |B| = 1 476 píxeles de borde
+  y 14 908 de regiones homogéneas. Se calcula el acierto en B y en su
+  complemento.
+
+---------------------------------------------------------------------
+PASO 2. Proporción de píxeles correctamente recuperados
+---------------------------------------------------------------------
+                  acierto   en bordes   en homogéneas   errores
+    contaminada   89.76%    90.45%      89.69%          1 678
+    restaurada    98.88%    89.77%      99.79%            183
+  - Los errores bajan de 1 678 a 183 (reducción del 89%).
+  - Desglose:
+      ruido corregido (y_i mal, \hat x_i bien):            1 519 de 1 678 (90.5%)
+      ruido no corregido (y_i mal, \hat x_i mal):            159
+      errores nuevos (y_i bien, la restauración lo dañó):     24
+  - Tipo de error: 101 píxeles de fondo restaurados como negro y 82 de la
+    silueta restaurados como blanco.
+  - Dónde están los errores (mapa de errores): casi todos en el contorno y
+    en las estructuras delgadas (cola, patas, orejas), más algunos grupos
+    pequeños de 2-4 píxeles de ruido en el fondo que el modelo conservó
+    porque, al estar juntos, se "apoyan" como vecinos.
+  - Regiones homogéneas: casi perfectas (99.79%). Bordes: la restauración no
+    mejora (90.45% -> 89.77%). En el contorno la evidencia de los vecinos está
+    dividida (s_i pequeño), así que el modelo no puede distinguir ruido de
+    forma real y además tiende a redondear esquinas y adelgazar detalles.
+
+---------------------------------------------------------------------
+PASO 3. Estimación de rho frente al valor de la simulación
+---------------------------------------------------------------------
+    rho0 (simulación) = 0.100;  proporción real de cambios = 0.1024
+    media posterior = 0.0867;   IC 95% = (0.0808, 0.0926);  Pr(rho >= 0.10 | y) = 0
+  - rho está SUBESTIMADO: el IC 95% no contiene ni 0.10 ni 0.1024.
+  - Explicación: dado x, rho se estima con n_d = # desacuerdos entre x y y
+    (Paso 5 de 2.1). En las muestras posteriores n_d ~ 1 420 < 1 678, porque:
+    (i) 159 píxeles de ruido no se corrigen: el modelo los toma como parte de
+        la imagen y no los cuenta como ruido;
+    (ii) con beta ~ 0.56 el Ising admite fluctuaciones aisladas propias del
+        campo, y cada muestra x conserva parte del ruido observado. Hay una
+        confusión parcial entre "fluctuación del Ising" y "ruido de
+        observación": parte del ruido se atribuye a x y no a rho.
+  - El sesgo por K finito va en la misma dirección: con K = 100 la media de
+    rho baja a 0.082 (2.2, Paso 5.2).
+
+---------------------------------------------------------------------
+PASO 4. Influencia de beta (beta fijo, rho fijo en su media posterior 0.0867)
+---------------------------------------------------------------------
+  Para cada beta se corrió Gibbs con beta y rho fijos (1 500 barridos, 300 de
+  calentamiento) y se restauró con pi_i > 0.5:
+    beta    acierto   bordes   homogéneas   errores
+    0.000   89.76%    90.45%   89.69%       1 678   (sin dependencia: x_hat = y)
+    0.200   89.76%    90.45%   89.69%       1 678
+    0.300   90.59%    90.45%   90.60%       1 542
+    0.400   96.38%    90.38%   96.97%         593
+    0.450   98.17%    90.31%   98.95%         300
+    0.500   98.65%    90.04%   99.50%         222
+    0.556   98.89%    89.77%   99.79%         182   (media posterior)
+    0.650   99.15%    91.12%   99.95%         139
+    0.800   99.19%    91.53%   99.95%         132
+    1.000   99.16%    91.06%   99.97%         137
+    1.500   98.66%    86.86%   99.83%         220
+  Lectura conectada con la derivación (2.1, Paso 4.7): con rho = 0.0867,
+  gamma = \tfrac12\log(0.9133/0.0867) = 1.177.
+  - beta < gamma/4 = 0.294: ni siquiera un píxel con los 4 vecinos en contra
+    se corrige -> la restauración es igual a y (beta = 0 y 0.2 dan lo mismo).
+  - 0.294 < beta < gamma/2 = 0.589: se corrigen los píxeles con 4 vecinos en
+    contra (|s_i| = 4), es decir, el ruido aislado. Por eso el acierto en
+    regiones homogéneas salta de 90.6% (beta = 0.3) a 99.8% (beta = 0.556).
+  - beta > 0.589: también se corrigen píxeles con 3 vecinos en contra
+    (|s_i| = 2), típicos del ruido pegado al contorno: los bordes mejoran
+    hasta ~91.5% (beta = 0.65-0.8).
+  - beta grande (1.5): el suavizado domina sobre los datos, redondea
+    esquinas y borra partes delgadas (cola, patas): los bordes caen a 86.9% y
+    el total baja.
+  - Conclusión: beta regula un compromiso entre eliminar ruido (regiones
+    homogéneas, favorecidas por beta grande) y conservar detalles (bordes y
+    estructuras finas, que sufren con beta muy grande). La media posterior
+    (0.556) cae en la zona buena pero un poco por debajo del óptimo
+    empírico (~0.8): no se ajusta beta mirando la original, solo se reporta.
+  - Imágenes (figura ising_efecto_beta): beta = 0.3 conserva casi todo el
+    ruido; 0.45 elimina el ruido aislado pero deja grupos; 0.556 limpia casi
+    todo; 1 da contornos más lisos y pierde algo de detalle en la cola.
+
+---------------------------------------------------------------------
+PASO 5. Sensibilidad de la restauración a K
+---------------------------------------------------------------------
+    K      acierto   bordes   homogéneas   errores   (una cadena cada uno)
+    10     99.15%    91.19%   99.94%       139
+    30     98.91%    89.97%   99.80%       178
+    100    98.72%    89.97%   99.58%       210
+  Con K menor, beta posterior es mayor (0.64 vs 0.56 vs 0.53) y, según el
+  Paso 4, eso mejora levemente la restauración en esta imagen. Paradoja a
+  comentar: la aproximación "menos exacta" restaura mejor, porque su sesgo
+  empuja beta hacia la región que favorece la eliminación del ruido. No se
+  usa para escoger K (sería usar la original).
+
+2.5 Tres niveles de contaminación: rho0 = 0.05, 0.10, 0.20
+Código: punto2.R (sección "Punto 5").
+Datos: datos/horse_contaminada_rho005/010/020 (.rds y .png),
+       datos/mcmc_ising_rho005.rds, datos/mcmc_ising_rho020.rds.
+Figuras: figuras/ising_escenarios.pdf (original, contaminada, restaurada, pi_i y
+errores por escenario), figuras/ising_posteriores_escenarios.pdf,
+figuras/ising_trazas_escenarios.pdf.
+
+---------------------------------------------------------------------
+PASO 1. Condiciones (idénticas en los tres escenarios)
+---------------------------------------------------------------------
+  - Misma imagen original y mismo mecanismo de contaminación, con
+    set.seed(2026) antes de contaminar (para 0.10 se verificó que se obtiene
+    exactamente la misma y que antes).
+  - Mismos hiperparámetros (beta ~ G(3,4), rho ~ U(0,1/2)), K = 30,
+    delta = 0.02, 8 000 iteraciones, 1 000 de calentamiento, 3 cadenas con los
+    mismos valores iniciales y semillas (101, 102, 103); en c1 y c2, x0 = y
+    del escenario; en c3, la misma imagen al azar.
+  - Las 6 cadenas nuevas se corrieron en paralelo: 372 s en total.
+
+---------------------------------------------------------------------
+PASO 2. Convergencia
+---------------------------------------------------------------------
+              R-hat beta   R-hat rho   ESS beta   aceptación beta
+    0.05        1.009        1.004       604         30.4%
+    0.10        1.004        1.001       494         27.4%
+    0.20        1.006        1.002       358         22.2%
+  Todas las cadenas convergen en menos de ~100 iteraciones (trazas) y
+  R-hat < 1.01. Con delta fijo la aceptación y el ESS bajan al aumentar el
+  ruido: con más ruido la posterior de x es más variable, x* también, y el
+  cociente de intercambio es más ruidoso.
+
+---------------------------------------------------------------------
+PASO 3. Estimaciones posteriores de beta y rho
+---------------------------------------------------------------------
+    rho0   cambios reales   beta (IC 95%)              rho (IC 95%)
+    0.05   0.0504           0.582 (0.560, 0.607)       0.0379 (0.0338, 0.0421)
+    0.10   0.1024           0.556 (0.536, 0.579)       0.0867 (0.0808, 0.0926)
+    0.20   0.2015           0.515 (0.497, 0.535)       0.1798 (0.1718, 0.1880)
+  - beta disminuye al aumentar el ruido. beta se ajusta a la suavidad de la
+    imagen muestreada x (la condición E_beta[S(X)] = S(x), 2.1 Paso 6.3d); con
+    más ruido las muestras de x conservan más irregularidades, S(x) es menor y
+    beta baja. beta debería ser propiedad de la imagen, no del ruido: esta
+    dependencia muestra que la estimación de beta "absorbe" parte del ruido.
+  - rho se subestima en los tres escenarios; el IC 95% nunca contiene el
+    valor real:
+      0.05: 0.038 vs 0.050  (-25% relativo, -0.012 absoluto)
+      0.10: 0.087 vs 0.102  (-15%, -0.016)
+      0.20: 0.180 vs 0.202  (-11%, -0.022)
+    El sesgo relativo disminuye con el ruido. Misma explicación que en 2.4
+    Paso 3: ruido no corregido y fluctuaciones del Ising atribuidas a x.
+  - Las posteriores de rho están bien separadas entre escenarios: el modelo
+    ordena correctamente los niveles de ruido aunque los subestime.
+
+---------------------------------------------------------------------
+PASO 4. Calidad de la restauración
+---------------------------------------------------------------------
+                    acierto   bordes    homogéneas   errores
+    0.05 contam.    94.96%    95.53%    94.91%         825
+    0.05 restaur.   99.37%    95.12%    99.79%         103
+    0.10 contam.    89.76%    90.45%    89.69%       1 678
+    0.10 restaur.   98.88%    89.77%    99.79%         183
+    0.20 contam.    79.85%    79.54%    79.88%       3 302
+    0.20 restaur.   97.85%    81.84%    99.44%         352
+            ruido corregido   no corregido   errores nuevos   inciertos (0.1<pi<0.9)
+    0.05      728 de 825 (88%)      97             6               847
+    0.10    1 519 de 1 678 (91%)   159            24             1 778
+    0.20    3 018 de 3 302 (91%)   284            68             2 802
+  - Los errores bajan en proporción similar en los tres casos: -87.5%,
+    -89.1% y -89.3%. El acierto restaurado disminuye con el ruido (99.4% ->
+    98.9% -> 97.9%), pero la restauración siempre supera con mucho a la
+    contaminada.
+  - Regiones homogéneas: casi perfectas en los tres (99.8%, 99.8%, 99.4%).
+    El ruido en zonas grandes y uniformes se elimina bien incluso con 20%.
+  - Bordes: con 0.05 y 0.10 la restauración no mejora el contorno
+    (95.5 -> 95.1; 90.5 -> 89.8); con 0.20 sí lo mejora (79.5 -> 81.8).
+    Explicación con los umbrales de 2.1 Paso 4.7, gamma = \tfrac12\log\{(1-\hat\rho)/\hat\rho\}:
+      rho0   rho_hat   gamma   gamma/4   gamma/2   beta_hat
+      0.05   0.038     1.617   0.404     0.809     0.582
+      0.10   0.087     1.177   0.294     0.589     0.556
+      0.20   0.180     0.759   0.190     0.379     0.515
+    Con poco ruido el dato pesa mucho (gamma grande): beta_hat supera gamma/4
+    (corrige ruido aislado) pero no gamma/2, de modo que un píxel con 3
+    vecinos en contra (típico del contorno) conserva su valor observado. Con
+    0.20 el dato pesa menos y beta_hat > gamma/2: también se corrigen esos
+    píxeles, y el contorno contaminado (muy dañado) mejora.
+  - Detalles finos: con 0.20 la cola y las patas quedan dentadas, con huecos
+    y protuberancias, y aparecen más grupos de ruido conservados en el fondo
+    (ruido agrupado que el modelo interpreta como estructura). La oreja y la
+    cabeza pierden definición. Con 0.05 los detalles se conservan casi
+    intactos.
+  - Incertidumbre: el número de píxeles inciertos crece con el ruido (847,
+    1 778, 2 802) y con 0.20 se concentra además a lo largo del contorno
+    (franja de colores intermedios en el mapa de pi_i), no solo en los
+    píxeles aislados.
+
+---------------------------------------------------------------------
+PASO 5. Conclusiones del modelo de Ising
+---------------------------------------------------------------------
+  - La dependencia espacial casi elimina el ruido en regiones homogéneas
+    para los tres niveles, reduciendo los errores ~89% en todos los casos.
+  - Las limitaciones están en bordes y estructuras delgadas, que empeoran
+    con más ruido; el modelo no distingue entre grupos de ruido y detalles
+    reales de pocos píxeles.
+  - beta y rho se estiman con mucha precisión (IC estrechos) pero con sesgo:
+    rho se subestima siempre y beta depende del nivel de ruido. Parte se debe
+    al modelo (confusión entre fluctuaciones del Ising y ruido) y parte a la
+    aproximación con K finito.
+  - El MCMC converge rápido (< 100 iteraciones) en los tres escenarios; el
+    cuello de botella es la mezcla de beta (ESS 360-600 de 21 000).
+
+=====================================================================
+ACTIVIDAD 4. Imagen RGB: modelo gaussiano multivariado
+Código: punto4.R, utilities.R (contaminar_gauss)
+(La actividad 3, escala de grises, queda pendiente.)
+=====================================================================
+
+4.0 Mecanismo de contaminación (sigma0 = 0.10)
+- Y_i = X_i^(0) + e_i, con e_i iid N_3(0, sigma0^2 I_3): ruido gaussiano
+  independiente entre píxeles y entre canales, misma varianza en R, G, B.
+  En el código se suma rnorm(3P, 0, sigma0) al arreglo M x N x 3.
+  [contaminar_gauss; la misma función sirve para la imagen en grises]
+- Semilla: set.seed(2026) inmediatamente antes de contaminar.
+- Verificación del ruido simulado (e = Y - X0, 16 384 valores por canal):
+              R        G        B
+    media   0.0006   0.0013  -0.0011      (teórico 0)
+    de      0.1004   0.1001   0.1005      (teórico 0.10)
+  Covarianza empírica de e (teórica Sigma0 = 0.01 I_3):
+    R  0.01007   0.00014  -0.00012
+    G  0.00014   0.01001   0.00003
+    B -0.00012   0.00003   0.01011
+  Correlaciones entre canales del ruido: 0.014, -0.012, 0.003 (~0).
+- Valores observados fuera de [0, 1] (se conservan para la inferencia, no
+  se recortan):
+              R        G        B
+    < 0     8.09%   10.58%   11.79%
+    > 1     3.64%    1.14%    1.21%
+  Rango de Y: [-0.381, 1.335]. La proporción es alta porque la original
+  tiene muchos valores saturados (1 727, 1 828 y 1 921 píxeles en 0 o 1 en
+  R, G, B: fondo negro del casco, zonas blancas): cerca de la mitad del
+  ruido en esos píxeles los saca del intervalo. Esto justifica el modelo
+  gaussiano en R (enunciado) y advierte que recortar Y sesgaría la
+  inferencia del ruido (la varianza aparente sería menor).
+- El recorte a [0, 1] se usa SOLO para visualizar (mostrar_img) y para el
+  PNG de datos/.
+- Guardado:
+    datos/astronaut_contaminada_sigma010.rds -> matriz P x 3 (fila i =
+      (R_i, G_i, B_i), orden por columnas), valores exactos sin recortar;
+      entrada del MCMC. Verificado que se recupera exactamente Y.
+    datos/astronaut_contaminada_sigma010.png -> versión recortada, solo para ver.
+  Figura: figuras/rgb_contaminacion_sigma010.pdf.
+- Visualmente: grano de colores (puntos rojos, verdes y azules) en toda la
+  imagen, más notorio en zonas lisas y claras (fondo gris, traje). Los
+  bordes y formas grandes siguen siendo reconocibles; se pierden detalles
+  finos (texto de la insignia, rasgos del rostro, estrellas de la bandera).
+  En las zonas saturadas (casco negro) el ruido se ve menos porque el
+  recorte de la visualización elimina la mitad negativa.
+
+4.1 Posterior conjunta y condicionales completas (desarrollo paso a paso)
+(Notación LaTeX lista para copiar al informe.)
+
+---------------------------------------------------------------------
+PASO 0. Notación y parametrizaciones
+---------------------------------------------------------------------
+  - x_i = (R_i, G_i, B_i)^T \in R^3; el vector completo se ordena POR PÍXEL:
+      x = (x_1^T, x_2^T, \dots, x_P^T)^T \in R^{3P}.
+    Este orden es el que hace que la media sea 1_P \otimes \mu y la precisión
+    (I_P + \lambda L) \otimes \Omega: el bloque 3 x 3 (i, j) de Q es (I_P + \lambda L)_{ij}\,\Omega.
+    En el código: X_m es la matriz P x 3 (fila i = x_i^T) y x = vec(X_m^T).
+  - R(\lambda) = I_P + \lambda L: R_{ii} = 1 + \lambda d_i,  R_{ij} = -\lambda si i \sim j,  0 en otro caso.
+  - s_i = \sum_{j \in N_i} x_j \in R^3 (suma de los vectores vecinos).
+  - Wishart (\nu grados de libertad, matriz de escala S, dimensión 3):
+      p(\Omega) = \frac{|\Omega|^{(\nu - 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S^{-1}\Omega)\}}{2^{3\nu/2} |S|^{\nu/2} \Gamma_3(\nu/2)},  \quad E(\Omega) = \nu S.
+  - Wishart inversa:
+      p(\Sigma) = \frac{|S|^{\nu/2} |\Sigma|^{-(\nu + 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S \Sigma^{-1})\}}{2^{3\nu/2} \Gamma_3(\nu/2)},  \quad E(\Sigma) = \frac{S}{\nu - 4}.
+    (\Sigma ~ IW_3(\nu, S) \iff \Sigma^{-1} ~ W_3(\nu, S^{-1}).)
+  - Gamma con tasa: p(\lambda) \propto \lambda^{a_\lambda - 1} e^{-b_\lambda \lambda}.
+  - Identidad de traza: para vectores u, v y matriz A,
+      u^T A v = \mathrm{tr}(A\, v u^T).
+
+---------------------------------------------------------------------
+PASO 1. Verosimilitud
+---------------------------------------------------------------------
+1.1 Un píxel: Y_i | X_i, \Sigma ~ N_3(x_i, \Sigma):
+    p(y_i | x_i, \Sigma) = (2\pi)^{-3/2} |\Sigma|^{-1/2} \exp\{-\tfrac12 (y_i - x_i)^T \Sigma^{-1} (y_i - x_i)\}.
+1.2 Independencia entre píxeles:
+    p(y | x, \Sigma) = (2\pi)^{-3P/2} |\Sigma|^{-P/2} \exp\left\{-\tfrac12 \sum_{i=1}^P (y_i - x_i)^T \Sigma^{-1} (y_i - x_i)\right\}.
+1.3 Forma de traza. Con la identidad del Paso 0:
+    \sum_i (y_i - x_i)^T \Sigma^{-1} (y_i - x_i) = \mathrm{tr}\left(\Sigma^{-1} \sum_i (y_i - x_i)(y_i - x_i)^T\right)
+                                             = \mathrm{tr}(\Sigma^{-1} S_e(x)),
+    S_e(x) = \sum_{i=1}^P (y_i - x_i)(y_i - x_i)^T   (matriz 3 x 3 de residuos).
+    Entonces
+    p(y | x, \Sigma) = (2\pi)^{-3P/2} |\Sigma|^{-P/2} \exp\{-\tfrac12 \mathrm{tr}(\Sigma^{-1} S_e(x))\}.     (1)
+
+---------------------------------------------------------------------
+PASO 2. Previa del campo: determinante y forma cuadrática
+---------------------------------------------------------------------
+  p(x | \mu, \Omega, \lambda) = (2\pi)^{-3P/2} |Q|^{1/2} \exp\{-\tfrac12 (x - 1_P \otimes \mu)^T Q (x - 1_P \otimes \mu)\},
+  Q = R(\lambda) \otimes \Omega.
+2.1 Determinante. Para A (n x n) y B (m x m): |A \otimes B| = |A|^m |B|^n. Con
+  A = R(\lambda) (P x P) y B = \Omega (3 x 3):
+    |Q| = |I_P + \lambda L|^3 \, |\Omega|^P,   luego   |Q|^{1/2} = |I_P + \lambda L|^{3/2} |\Omega|^{P/2}.    (2)
+  El determinante se SEPARA en un factor que solo depende de lambda y otro
+  que solo depende de Omega.
+2.2 Forma cuadrática. Sea z_i = x_i - \mu y z = x - 1_P \otimes \mu. Por la estructura en
+  bloques de Q:
+    z^T Q z = \sum_{i}\sum_{j} R_{ij}\, z_i^T \Omega z_j
+            = \sum_i (1 + \lambda d_i) z_i^T \Omega z_i - 2\lambda \sum_{i \sim j} z_i^T \Omega z_j
+  (cada arista aparece dos veces, como (i,j) y (j,i), y \Omega es simétrica).
+  Como \sum_i d_i z_i^T \Omega z_i = \sum_{i \sim j} (z_i^T \Omega z_i + z_j^T \Omega z_j):
+    z^T Q z = \sum_i z_i^T \Omega z_i + \lambda \sum_{i \sim j} (z_i^T \Omega z_i - 2 z_i^T \Omega z_j + z_j^T \Omega z_j)
+            = \sum_i z_i^T \Omega z_i + \lambda \sum_{i \sim j} (z_i - z_j)^T \Omega (z_i - z_j).
+  Y como z_i - z_j = x_i - x_j (\mu se cancela):
+    (x - 1\otimes\mu)^T Q (x - 1\otimes\mu) = \sum_{i=1}^P (x_i - \mu)^T \Omega (x_i - \mu) + \lambda \sum_{i \sim j} (x_i - x_j)^T \Omega (x_i - x_j).   (3)
+  Interpretación: el primer término concentra cada color alrededor de \mu;
+  el segundo penaliza diferencias de color entre vecinos (suavidad), con
+  la "métrica" \Omega, que pondera y relaciona los canales.
+2.3 Forma de traza. Con la identidad del Paso 0, (3) es \mathrm{tr}(\Omega\, T), con
+    T(x, \mu, \lambda) = C(x, \mu) + \lambda D(x),
+    C(x, \mu) = \sum_i (x_i - \mu)(x_i - \mu)^T,   D(x) = \sum_{i \sim j} (x_i - x_j)(x_i - x_j)^T.
+  (Matricialmente, con Z = X_m - 1_P \mu^T: T = Z^T R(\lambda) Z.)
+  Observación: D(x) no depende de \mu porque L 1_P = 0.
+  Entonces
+    p(x | \mu, \Omega, \lambda) = (2\pi)^{-3P/2} |I_P + \lambda L|^{3/2} |\Omega|^{P/2} \exp\{-\tfrac12 \mathrm{tr}(\Omega\, [C(x,\mu) + \lambda D(x)])\}.   (4)
+
+---------------------------------------------------------------------
+PASO 3. Posterior conjunta
+---------------------------------------------------------------------
+3.1 Estructura: y depende de los parámetros solo a través de (x, \Sigma);
+  x depende de (\mu, \Omega, \lambda); los parámetros son independientes a priori:
+    p(x, \mu, \Omega, \lambda, \Sigma | y) = \frac{p(y | x, \Sigma)\, p(x | \mu, \Omega, \lambda)\, p(\Sigma)\, p(\mu)\, p(\Omega)\, p(\lambda)}{p(y)}.
+3.2 Sustituyendo (1), (4) y las previas, y eliminando las constantes que no
+  dependen de ningún parámetro ((2\pi)^{...}, p(y), las constantes de
+  normalización de las previas, que solo dependen de hiperparámetros):
+    p(x, \mu, \Omega, \lambda, \Sigma | y) \propto
+       |\Sigma|^{-P/2} \exp\{-\tfrac12 \mathrm{tr}(\Sigma^{-1} S_e(x))\}
+     \times |I_P + \lambda L|^{3/2} |\Omega|^{P/2} \exp\{-\tfrac12 \mathrm{tr}(\Omega [C(x,\mu) + \lambda D(x)])\}
+     \times |\Sigma|^{-(\nu_\varepsilon + 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S_\varepsilon \Sigma^{-1})\}
+     \times \exp\{-\tfrac12 (\mu - m_\mu)^T V_\mu^{-1} (\mu - m_\mu)\}
+     \times |\Omega|^{(\nu_\Omega - 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S_\Omega^{-1} \Omega)\}
+     \times \lambda^{a_\lambda - 1} e^{-b_\lambda \lambda}.                                              (5)
+  El factor |I_P + \lambda L|^{3/2} |\Omega|^{P/2} (de |Q|^{1/2}) NO se puede eliminar: depende
+  de \lambda y de \Omega.
+
+---------------------------------------------------------------------
+PASO 4. Condicional completa de X_i
+---------------------------------------------------------------------
+4.1 Términos de (5) que contienen x_i (los demás se cancelan al normalizar):
+    - verosimilitud:  -\tfrac12 (y_i - x_i)^T \Sigma^{-1} (y_i - x_i);
+    - de (3), término de nivel:  -\tfrac12 (x_i - \mu)^T \Omega (x_i - \mu);
+    - de (3), aristas que contienen a i:  -\tfrac{\lambda}{2} \sum_{j \in N_i} (x_i - x_j)^T \Omega (x_i - x_j).
+4.2 Expansión en x_i (todo lo que no tiene x_i va a la constante):
+    (y_i - x_i)^T \Sigma^{-1} (y_i - x_i) = x_i^T \Sigma^{-1} x_i - 2 x_i^T \Sigma^{-1} y_i + c,
+    (x_i - \mu)^T \Omega (x_i - \mu) = x_i^T \Omega x_i - 2 x_i^T \Omega \mu + c,
+    \sum_{j \in N_i} (x_i - x_j)^T \Omega (x_i - x_j) = d_i\, x_i^T \Omega x_i - 2 x_i^T \Omega s_i + c.
+4.3 Suma:
+    \log p(x_i | \cdot) = -\tfrac12 \left\{ x_i^T [\Sigma^{-1} + (1 + \lambda d_i)\Omega] x_i - 2 x_i^T [\Sigma^{-1} y_i + \Omega(\mu + \lambda s_i)] \right\} + c.
+4.4 Completando el cuadrado (si \log p = -\tfrac12 (x^T A x - 2 x^T b) + c, entonces x ~ N(A^{-1}b, A^{-1})):
+    X_i | x_{-i}, \mu, \Omega, \lambda, \Sigma, y ~ N_3(m_i, \Lambda_i^{-1}),
+    \Lambda_i = \Sigma^{-1} + (1 + \lambda d_i)\, \Omega,
+    m_i = \Lambda_i^{-1} [\Sigma^{-1} y_i + \Omega (\mu + \lambda s_i)].
+  -> Normal trivariada (distribución conocida).
+4.5 Interpretación. Sin datos, la condicional previa es
+    X_i | x_{-i} ~ N_3(\bar\nu_i, [(1 + \lambda d_i)\Omega]^{-1}),   \bar\nu_i = \frac{\mu + \lambda s_i}{1 + \lambda d_i},
+  un promedio entre \mu y la suma de los vecinos (si \lambda es grande, \bar\nu_i ≈ media
+  de los vecinos). Como \Omega(\mu + \lambda s_i) = (1 + \lambda d_i)\Omega\,\bar\nu_i:
+    m_i = \Lambda_i^{-1} [\Sigma^{-1} y_i + (1 + \lambda d_i)\Omega\, \bar\nu_i],
+  un promedio de la observación y_i y del valor sugerido por los vecinos,
+  ponderado por sus precisiones (matriciales): \Sigma^{-1} (confianza en el dato) y
+  (1 + \lambda d_i)\Omega (confianza en la suavidad). Al ser matrices, la corrección
+  de un canal puede usar información de los otros canales.
+4.6 Dependencia: m_i y \Lambda_i solo usan y_i, los vecinos (s_i, d_i) y los
+  parámetros (\mu, \Omega, \lambda, \Sigma): propiedad de Markov del GMRF (Q solo tiene
+  bloques no nulos en la diagonal y entre vecinos).
+4.7 Igual que en Ising, los píxeles "negros" del tablero son condicionalmente
+  independientes dados los "blancos" (no hay bloques de Q entre píxeles del
+  mismo color), lo que permite actualizarlos todos a la vez.
+
+---------------------------------------------------------------------
+PASO 5. Condicional completa de Sigma
+---------------------------------------------------------------------
+5.1 Factores de (5) con \Sigma: verosimilitud y previa IW:
+    |\Sigma|^{-P/2} \exp\{-\tfrac12 \mathrm{tr}(\Sigma^{-1} S_e)\} \cdot |\Sigma|^{-(\nu_\varepsilon + 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S_\varepsilon \Sigma^{-1})\}
+    = |\Sigma|^{-(\nu_\varepsilon + P + 4)/2} \exp\{-\tfrac12 \mathrm{tr}([S_\varepsilon + S_e(x)]\Sigma^{-1})\}
+  (usando \mathrm{tr}(\Sigma^{-1} S_e) = \mathrm{tr}(S_e \Sigma^{-1}) y la linealidad de la traza).
+5.2 Es el núcleo de una Wishart inversa:
+    \Sigma | x, y ~ IW_3(\nu_\varepsilon + P,\ S_\varepsilon + S_e(x)),   S_e(x) = \sum_i (y_i - x_i)(y_i - x_i)^T.
+  -> Conocida (conjugada). Grados de libertad: los previos más un "dato"
+  por píxel; escala: la previa más la matriz de residuos.
+  E(\Sigma | \cdot) = (S_\varepsilon + S_e)/(\nu_\varepsilon + P - 4) \approx S_e/P (covarianza empírica de los residuos).
+
+---------------------------------------------------------------------
+PASO 6. Condicional completa de mu
+---------------------------------------------------------------------
+6.1 Factores con \mu: el término de nivel de (3) y la previa normal. El término
+  de suavidad no contiene \mu (Paso 2.3: L 1_P = 0).
+    \sum_i (x_i - \mu)^T \Omega (x_i - \mu) = P \mu^T \Omega \mu - 2 \mu^T \Omega \sum_i x_i + c = P \mu^T \Omega \mu - 2P \mu^T \Omega \bar x + c,
+    (\mu - m_\mu)^T V_\mu^{-1} (\mu - m_\mu) = \mu^T V_\mu^{-1} \mu - 2 \mu^T V_\mu^{-1} m_\mu + c,
+  con \bar x = \tfrac1P \sum_i x_i.
+6.2 Suma y completación del cuadrado (como en 4.4):
+    \mu | x, \Omega ~ N_3(m_\mu^*, V_\mu^*),
+    V_\mu^* = (V_\mu^{-1} + P\,\Omega)^{-1},   m_\mu^* = V_\mu^* (V_\mu^{-1} m_\mu + P\,\Omega\,\bar x).
+  -> Normal trivariada (conocida). No depende de \lambda ni de \Sigma. Con P grande,
+  m_\mu^* \approx \bar x (color medio de la imagen) y V_\mu^* \approx (P\Omega)^{-1}.
+
+---------------------------------------------------------------------
+PASO 7. Condicional completa de Omega
+---------------------------------------------------------------------
+7.1 Factores con \Omega: |\Omega|^{P/2} (del determinante (2)), la forma cuadrática (4) y
+  la previa Wishart:
+    |\Omega|^{P/2} \exp\{-\tfrac12 \mathrm{tr}(\Omega\, T)\} \cdot |\Omega|^{(\nu_\Omega - 4)/2} \exp\{-\tfrac12 \mathrm{tr}(S_\Omega^{-1} \Omega)\}
+    = |\Omega|^{(\nu_\Omega + P - 4)/2} \exp\{-\tfrac12 \mathrm{tr}([S_\Omega^{-1} + T]\Omega)\}.
+7.2 Es el núcleo de una Wishart:
+    \Omega | x, \mu, \lambda ~ W_3\left(\nu_\Omega + P,\ [S_\Omega^{-1} + C(x,\mu) + \lambda D(x)]^{-1}\right).
+  -> Conocida (conjugada). Notar que sin el factor |\Omega|^{P/2} que viene de |Q|
+  los grados de libertad serían \nu_\Omega (no \nu_\Omega + P): el determinante es el que
+  hace que los datos informen sobre \Omega.
+  Interpretación: E(\Omega | \cdot) = (\nu_\Omega + P)[S_\Omega^{-1} + C + \lambda D]^{-1}: \Omega es grande (mucha
+  precisión) cuando los colores varían poco alrededor de \mu (C pequeña) y
+  entre vecinos (D pequeña).
+
+---------------------------------------------------------------------
+PASO 8. Condicional completa de lambda
+---------------------------------------------------------------------
+8.1 Factores con \lambda: |I_P + \lambda L|^{3/2} (del determinante), el término de suavidad
+  y la previa Gamma:
+    p(\lambda | x, \Omega) \propto \lambda^{a_\lambda - 1} |I_P + \lambda L|^{3/2} \exp\left\{-\lambda\left[b_\lambda + \tfrac12 \mathrm{tr}(\Omega D(x))\right]\right\},  \lambda > 0,
+    \mathrm{tr}(\Omega D(x)) = \sum_{i \sim j} (x_i - x_j)^T \Omega (x_i - x_j).
+  -> NO es una distribución conocida, por el factor |I_P + \lambda L|^{3/2}. No depende de
+  \mu (L 1 = 0) ni de \Sigma. Se actualiza con Metropolis-Hastings.
+8.2 Papel del determinante. Sin él quedaría Gamma(a_\lambda, b_\lambda + \tfrac12 \mathrm{tr}(\Omega D)):
+  la suavidad solo penalizaría y \lambda se iría hacia 0 (la posterior estaría
+  dominada por la previa). El determinante es la constante de
+  normalización del campo: al crecer \lambda el campo se concentra y |I + \lambda L|
+  crece, "premiando" a \lambda. El balance se ve en la derivada del logaritmo:
+    \frac{d}{d\lambda} \log p(\lambda | \cdot) = \frac{a_\lambda - 1}{\lambda} + \frac32 \mathrm{tr}[(I + \lambda L)^{-1} L] - b_\lambda - \tfrac12 \mathrm{tr}(\Omega D(x)),
+    \mathrm{tr}[(I + \lambda L)^{-1} L] = \sum_k \frac{e_k}{1 + \lambda e_k},
+  con e_k \ge 0 los valores propios de L: \lambda se ubica donde la suavidad
+  "esperada" bajo el campo iguala la observada (\tfrac12 \mathrm{tr}(\Omega D)).
+  A diferencia de Z(\beta) en Ising, este determinante SÍ se puede calcular:
+    \log|I_P + \lambda L| = 2 \sum_k \log \ell_{kk},   con I_P + \lambda L = \mathcal{L}\mathcal{L}^T (Cholesky disperso),
+  sin invertir la matriz (P x P dispersa, 5 no ceros por fila).
+8.3 Observación útil (verificación): en la grilla de 4 vecinos L es la suma
+  de Kronecker de las Laplacianas de dos caminos, L = L_M \otimes I_N + I_M \otimes L_N, y
+  sus valores propios son conocidos:
+    e_{kl} = 2 - 2\cos(\pi k / M) + 2 - 2\cos(\pi l / N),  k = 0..M-1,  l = 0..N-1,
+  luego \log|I + \lambda L| = \sum_{k,l} \log(1 + \lambda e_{kl}). Sirve para comprobar el
+  cálculo por Cholesky.
+
+---------------------------------------------------------------------
+Resumen de condicionales completas
+---------------------------------------------------------------------
+  X_i | resto    ~ N_3(\Lambda_i^{-1}[\Sigma^{-1} y_i + \Omega(\mu + \lambda s_i)],\ \Lambda_i^{-1}),  \Lambda_i = \Sigma^{-1} + (1 + \lambda d_i)\Omega   (conocida)
+  \Sigma | resto  ~ IW_3(\nu_\varepsilon + P,\ S_\varepsilon + \sum_i (y_i - x_i)(y_i - x_i)^T)                                 (conocida)
+  \mu | resto     ~ N_3((V_\mu^{-1} + P\Omega)^{-1}(V_\mu^{-1} m_\mu + P\Omega\bar x),\ (V_\mu^{-1} + P\Omega)^{-1})            (conocida)
+  \Omega | resto  ~ W_3(\nu_\Omega + P,\ [S_\Omega^{-1} + C(x,\mu) + \lambda D(x)]^{-1})                                     (conocida)
+  \lambda | resto  \propto \lambda^{a-1} |I + \lambda L|^{3/2} \exp\{-\lambda[b + \tfrac12 \mathrm{tr}(\Omega D(x))]\}                      (no estándar: MH)
+
+Verificación numérica de las derivaciones (grilla 3 x 4, P = 12, x de
+dimensión 36, parámetros y matrices definidas positivas al azar):
+  - Forma cuadrática (3): z^T Q z = tr(Omega T) = 44.99617 (idénticos).
+  - Determinante (2): log|Q| = 3 log|R| + P log|Omega| = 67.22865.
+  - Para cada parámetro se evaluó log posterior conjunta (5) - log de la
+    condicional derivada en 20 valores distintos del parámetro (los demás
+    fijos): la diferencia es constante (variación relativa < 6e-16) para X_i
+    (píxel interior y esquina), Sigma, mu, Omega y el núcleo de lambda.
+  - X_i coincide además con la condicional de la normal conjunta de
+    dimensión 3P, calculada con la precisión completa
+    I_P (x) Sigma^{-1} + Q: diferencias de 1e-16 en la media y 0 en la precisión.
+  - log|I + lambda L| en la grilla 128 x 128 por Cholesky disperso
+    (Matrix::determinant) coincide con la fórmula de valores propios hasta 6
+    decimales (16 848.056091 para lambda = 0.5; 46 872.386659 para lambda = 5),
+    y tarda ~0.03 s.
+
+4.2 Algoritmo MCMC: Gibbs (X_i, mu, Omega, Sigma) + Metropolis-Hastings (lambda)
+Código: utilities.R (rgb_prep, logdet_IL, barrido_rgb, mcmc_rgb, correr_cadenas_rgb),
+punto4.R (sección "Punto 2"). Resultados: datos/mcmc_rgb_sigma010.rds.
+Figura: figuras/rgb_convergencia_sigma010.pdf.
+
+---------------------------------------------------------------------
+PASO 1. Esquema de una iteración
+---------------------------------------------------------------------
+  Repetir n_interno = 5 veces (ciclo de Gibbs, barato):
+    1. X: un barrido de Gibbs por tablero con X_i | resto ~ N_3(m_i, \Lambda_i^{-1}) (4.1, Paso 4).
+    2. \Sigma | X, Y ~ IW_3(\nu_\varepsilon + P, S_\varepsilon + S_e(X)).
+    3. \mu | X, \Omega ~ N_3(m_\mu^*, V_\mu^*).
+    4. \Omega | X, \mu, \lambda ~ W_3(\nu_\Omega + P, [S_\Omega^{-1} + C + \lambda D]^{-1}).
+  Luego (una vez por iteración, caro por el determinante):
+    5. \lambda: Metropolis-Hastings con \Omega fija (el pedido en el enunciado).
+    6. (\lambda, \Omega): movimiento MH conjunto sobre la cresta \lambda\Omega = constante.
+  Después del calentamiento se acumulan \sum x y \sum x^2 para la media y la
+  desviación posterior de cada píxel y canal (punto 3), y se guardan las
+  trazas completas de 8 píxeles seleccionados.
+
+---------------------------------------------------------------------
+PASO 2. Actualización de X (Gibbs por tablero, vectorizado)
+---------------------------------------------------------------------
+2.1 Como en Ising, los píxeles "negros" (r + c par) solo tienen vecinos
+  "blancos": Q no tiene bloques entre píxeles del mismo color y la
+  verosimilitud es diagonal por píxel, así que dados los blancos los vectores
+  x_i negros son condicionalmente independientes y se muestrean a la vez.
+2.2 Sumas de vecinos para todos los píxeles de un color: S = A_{color,\cdot} X
+  (producto disperso por la matriz P x 3).
+2.3 Lado derecho en forma de filas: b_i^T = y_i^T \Sigma^{-1} + (\mu + \lambda s_i)^T \Omega.
+2.4 \Lambda_i = \Sigma^{-1} + (1 + \lambda d_i)\Omega solo depende de d_i \in \{2, 3, 4\}: se factorizan
+  solo 3 matrices 3 x 3 por medio barrido (Cholesky \Lambda = U^T U).
+2.5 Muestreo: con z ~ N_3(0, I),
+    x_i^T = (b_i^T U^{-1} + z^T)\, U^{-T},
+  ya que b_i^T U^{-1} U^{-T} = b_i^T \Lambda^{-1} = m_i^T y \mathrm{Cov}(U^{-1} z) = U^{-1}U^{-T} = \Lambda^{-1}.
+2.6 Validación: en una grilla 3 x 4 (x de dimensión 36), 40 000 barridos
+  reproducen la media y la covarianza de la posterior exacta
+  N(Q_p^{-1} b, Q_p^{-1}), Q_p = I_P \otimes \Sigma^{-1} + Q: error máximo 0.007 en medias (escala
+  0.3) y 0.002 en covarianzas (escala 0.15).
+
+---------------------------------------------------------------------
+PASO 3. Sigma, mu y Omega (Gibbs exacto)
+---------------------------------------------------------------------
+  - \Sigma: se muestrea W ~ W_3(\nu_\varepsilon + P, (S_\varepsilon + S_e)^{-1}) con rWishart y \Sigma = W^{-1}
+    (\Sigma ~ IW(\nu, S) \iff \Sigma^{-1} ~ W(\nu, S^{-1})). Verificado: la media simulada coincide
+    con S/(\nu - 4) (error 7e-4).
+  - \mu: m_\mu^* + chol(V_\mu^*)^T z.
+  - \Omega: rWishart con escala [S_\Omega^{-1} + C + \lambda D]^{-1} (en R, E = gl x escala).
+
+---------------------------------------------------------------------
+PASO 4. Metropolis-Hastings para lambda (pedido en el enunciado)
+---------------------------------------------------------------------
+4.1 Propuesta: paseo aleatorio en escala logarítmica,
+    \lambda^* = \lambda e^{\delta z},  z ~ N(0, 1)   (garantiza \lambda^* > 0).
+  En la variable \eta = \log\lambda la propuesta es simétrica; la densidad de \eta es
+  p(\lambda | \cdot)\, \lambda (jacobiano), así que
+    \log\alpha = \log p(\lambda^* | \cdot) - \log p(\lambda | \cdot) + \log\lambda^* - \log\lambda
+             = (a_\lambda - 1)\log\frac{\lambda^*}{\lambda} + \frac32\left[\log|I + \lambda^* L| - \log|I + \lambda L|\right]
+               - (\lambda^* - \lambda)\left[b_\lambda + \tfrac12 \mathrm{tr}(\Omega D)\right] + \log\frac{\lambda^*}{\lambda}.
+4.2 Determinante: \log|I + \lambda L| = 2\sum_k \log \ell_{kk}, con I + \lambda L = \mathcal L \mathcal L^T (Cholesky
+  disperso con permutación que reduce el llenado). El análisis simbólico
+  (patrón de no ceros y permutación) se hace una sola vez y en cada
+  iteración solo se actualizan los valores numéricos (Matrix::update):
+  ~32 ms por determinante, sin invertir ninguna matriz. Se guarda el valor
+  del estado actual para no recalcularlo.
+  Verificación: coincide con la fórmula exacta de valores propios
+  \sum_{k,l}\log(1 + \lambda e_{kl}) hasta 6 decimales.
+4.3 Validación del paso MH (grilla 3 x 4, x y \Omega fijos): media de la cadena
+  1.1754 frente a 1.1771 calculada por integración numérica.
+
+---------------------------------------------------------------------
+PASO 5. Problema de mezcla y movimiento conjunto sobre la cresta (lambda, Omega)
+---------------------------------------------------------------------
+5.1 Evidencia (corridas piloto, solo pasos 1-5): partiendo de lambda = 100
+  y lambda = 2 000, tras 3 000 iteraciones las cadenas estaban en
+  lambda ≈ 607 y ≈ 1 531 (sin acuerdo), pero con el producto casi igual:
+  lambda * Omega_GG = 306 y 320. Los datos identifican bien la precisión
+  de suavidad \lambda\Omega (cuánto se parecen los vecinos), pero no cómo se reparte
+  entre \lambda y \Omega. Con \Omega fija, \lambda | \Omega está muy concentrada (\lambda\Omega casi
+  determinado), de modo que cada paso de MH lo mueve muy poco y la cadena
+  recorre la cresta lentamente.
+5.2 Explicación con la condicional de Omega: E(\Omega | \cdot) \approx P [C + \lambda D]^{-1}. Cuando
+  \lambda D domina a C, \Omega \approx P(\lambda D)^{-1} y \lambda\Omega \approx P D^{-1}, que no depende de \lambda.
+  El modelo tiende a un campo intrínseco (precisión \propto L) y solo el
+  término de nivel C (débil) distingue los valores de \lambda.
+5.3 Movimiento conjunto. Con u ~ N(0, \delta_r^2):
+    \lambda^* = \lambda e^{u},   \Omega^* = \Omega e^{-u}   (deja fijo \lambda\Omega).
+  Es una transformación determinista T_u con inversa T_{-u} y u simétrico.
+  En las coordenadas \theta = (\lambda, \Omega_{11}, \Omega_{22}, \Omega_{33}, \Omega_{12}, \Omega_{13}, \Omega_{23}) su jacobiano es
+  diagonal: e^{u} para \lambda y e^{-u} para cada uno de los 6 elementos de \Omega:
+    |\partial T_u / \partial\theta| = e^{u} (e^{-u})^6 = e^{-5u}.
+  Probabilidad de aceptación (MH con transformación determinista, Green, 1995):
+    \alpha = \min\{1,\ \pi(\lambda^*, \Omega^*)/\pi(\lambda, \Omega) \cdot e^{-5u}\},
+    \log\pi(\lambda, \Omega) = \frac{\nu_\Omega + P - 4}{2}\log|\Omega| - \tfrac12\mathrm{tr}([S_\Omega^{-1} + C + \lambda D]\Omega)
+                       + (a_\lambda - 1)\log\lambda - b_\lambda\lambda + \tfrac32\log|I + \lambda L|
+  (la posterior conjunta (5) de 4.1 restringida a \lambda y \Omega).
+5.4 Validez: cada paso (Gibbs, MH de lambda, movimiento conjunto) deja
+  invariante la posterior, y la composición de núcleos invariantes también
+  lo hace: el algoritmo sigue muestreando la misma distribución, solo mezcla
+  mejor. Se mantiene el MH de lambda pedido en el enunciado; el movimiento
+  conjunto es un paso adicional.
+5.5 Validación (grilla 3 x 4, x y mu fijos): la marginal exacta de lambda
+  se obtiene integrando Omega (Wishart conjugada):
+    p(\lambda | x, \mu) \propto \lambda^{a-1} e^{-b\lambda} |I + \lambda L|^{3/2} |S_\Omega^{-1} + C + \lambda D|^{-(\nu_\Omega + P)/2},
+  con media 1.0365. Cadenas de 60 000 iteraciones: solo MH 1.046; MH +
+  cresta 1.049; solo cresta 1.032. Las tres coinciden (error Monte Carlo).
+5.6 Efecto en los datos reales: con el movimiento conjunto, las pilotas
+  desde lambda = 100 y 2 000 coinciden (media 1 305 y 1 334, de ≈ 245) en
+  menos de 100 iteraciones.
+
+---------------------------------------------------------------------
+PASO 6. Ciclos internos de Gibbs para Sigma
+---------------------------------------------------------------------
+6.1 Con 1 ciclo de Gibbs por iteración (6 000 iteraciones, 3 cadenas),
+  lambda, mu y Omega convergían, pero Sigma no: R-hat hasta 1.11 y ESS
+  81-190 de 15 000. Causa: acoplamiento entre Sigma y X. Si Sigma sube, la
+  condicional de x_i da más peso a los vecinos, x se suaviza, los residuos
+  y - x crecen y Sigma vuelve a subir (cómo se reparte la variabilidad
+  entre ruido y señal se ajusta lentamente).
+6.2 El costo por iteración lo dominan los dos determinantes (~64 ms), y el
+  ciclo de Gibbs (X, Sigma, mu, Omega) cuesta ~10 ms. Repetir el ciclo 5
+  veces por iteración multiplica los pasos de Sigma por 5 con un costo
+  extra pequeño (0.08 -> 0.117 s por iteración). Resultado: ESS de Sigma
+  457-949 y R-hat < 1.01.
+
+---------------------------------------------------------------------
+PASO 7. Hiperparámetros
+---------------------------------------------------------------------
+  - \Sigma ~ IW_3(5, 0.04 I): E(\Sigma) = 0.04 I (desviación de 0.2 por canal, 20% del
+    rango; NO centrada en el valor de la simulación 0.01 I). \nu = 5 es el
+    mínimo entero con media finita (\nu > p + 1 = 4). Peso: 5 frente a P = 16 384
+    "observaciones".
+  - \mu ~ N_3(0.5 \cdot 1, 0.25 I): centrada en el punto medio de [0, 1], con
+    desviación 0.5 por canal (cubre todo el rango de intensidades).
+  - \Omega ~ W_3(4, I): E(\Omega) = 4I; \nu = 4 es poco informativo (p + 1) y pesa 4
+    frente a P.
+  - \lambda ~ G(1, 0.01): exponencial de media 100 y desviación 100, elegida
+    como vaga a priori.
+  OBSERVACIÓN IMPORTANTE (sensibilidad): la posterior de lambda quedó en
+  ~1 300, en la cola de esa previa (Pr(lambda > 1 300) = e^{-13}). Como lambda
+  está débilmente identificado a lo largo de la cresta, la previa sí influye:
+  en log p(lambda | .) el término -b_lambda * lambda aporta una pendiente de
+  -0.01; con desviación posterior ~228, una aproximación normal sugiere que
+  la previa desplaza la media de lambda hacia abajo del orden de
+  0.01 x 228^2 ≈ 500. Es de esperar que la restauración dependa poco de esto
+  (depende sobre todo de lambda*Omega, bien identificado), pero conviene
+  comprobarlo con una corrida de sensibilidad (p. ej., lambda ~ G(1, 0.0005)).
+
+---------------------------------------------------------------------
+PASO 8. Calibración y condiciones de ejecución
+---------------------------------------------------------------------
+  - delta (MH de log lambda): con Omega fija lambda está muy concentrada;
+    delta = 0.1 y 0.05 dieron 13-16% de aceptación; con delta = 0.02 la
+    aceptación es ~36%.
+  - delta_r (cresta): la desviación posterior de log lambda es ~0.18;
+    delta_r = 0.3 dio 55% de aceptación y delta_r = 0.45 (≈ 2.4 x 0.18,
+    Roberts y Rosenthal, 2001) da ~42%.
+  - 3 cadenas x 6 000 iteraciones, 1 000 de calentamiento (15 000 retenidas),
+    5 ciclos de Gibbs por iteración. Valores iniciales dispersos:
+      c1: X = Y, mu = 0.2·1, Omega = cov(Y)^{-1}, lambda = 10,   Sigma = 0.001 I  (semilla 401)
+      c2: X = Y, mu = media de Y, Omega = I,     lambda = 500,  Sigma = 0.01 I   (semilla 402)
+      c3: X = imagen plana (color medio), mu = 0.8·1, Omega = 0.05 I,
+          lambda = 5 000, Sigma = 0.05 I                                         (semilla 403)
+  - Tiempo: ~0.117 s por iteración; 711 s para las 3 cadenas en paralelo.
+  - Píxeles con traza completa (fila, columna): fondo (10, 80), pelo (12, 60),
+    rostro (30, 55), cohete (40, 108), borde traje/fondo (78, 91),
+    traje (80, 30), insignia (93, 43), casco negro (115, 100).
+
+---------------------------------------------------------------------
+PASO 9. Convergencia y tasas de aceptación (sigma0 = 0.10)
+---------------------------------------------------------------------
+                 media      de        ESS     R-hat
+    mu_R         0.5572    0.0577   15 082    1.000
+    mu_G         0.4184    0.0558   15 213    1.000
+    mu_B         0.3801    0.0592   15 358    1.000
+    Sigma_RR     0.0053    0.0002      581    1.008
+    Sigma_GG     0.0065    0.0002      515    1.009
+    Sigma_BB     0.0051    0.0002      457    1.007
+    Sigma_RG    -0.0025    0.0001      549    1.005
+    Sigma_RB    -0.0017    0.0001      949    1.002
+    Sigma_GB    -0.0034    0.0001      579    1.007
+    Omega_RR     0.0693    0.0123    3 109    1.000
+    Omega_GG     0.2393    0.0454    1 938    1.000
+    Omega_BB     0.1158    0.0218    2 246    1.000
+    Omega_RG    -0.0958    0.0183    2 050    1.000
+    Omega_RB     0.0388    0.0084    1 330    1.000
+    Omega_GB    -0.1442    0.0279    1 833    1.000
+    lambda       1 301      228      3 329    1.001
+  - Todos los R-hat < 1.01; las trazas de las 3 cadenas se superponen desde
+    las primeras decenas de iteraciones pese a los inicios extremos
+    (lambda de 10 a 5 000; imagen plana en c3).
+  - Píxeles seleccionados (24 = 8 píxeles x 3 canales): R-hat entre 0.9999
+    y 1.0009; ESS entre 10 046 y 15 401 (x mezcla muy bien).
+  - Aceptación: MH de lambda 35.5%, 36.0%, 36.4%; movimiento conjunto 41.4%,
+    42.0%, 41.6% (c1, c2, c3).
+  - La ACF de lambda cae a ~0 hacia el rezago 10.
+  - Adelanto para el punto 4: Sigma se estima por debajo del valor de la
+    simulación (diagonal ~0.005-0.0065 frente a 0.01) y con covarianzas
+    negativas entre canales, aunque el ruido simulado no está
+    correlacionado: parte del ruido se atribuye a x. Analizar en el punto 4.
+
+---------------------------------------------------------------------
+PASO 10. Sensibilidad a la previa de lambda
+---------------------------------------------------------------------
+Código: punto4.R (sección "Sensibilidad a la previa de lambda").
+Datos: datos/mcmc_rgb_sigma010_lambda_vaga.rds.
+
+10.1 Motivación. La posterior de lambda (media 1 301) cae en la cola de la
+     previa G(1, 0.01) (media 100, P(\lambda > 1300) = e^{-13} \approx 2\cdot 10^{-6}).
+     Se repitieron las mismas 3 cadenas (mismos valores iniciales, semillas,
+     delta, delta_r, n_interno, 6 000 iteraciones y 1 000 de calentamiento)
+     cambiando solo la previa a \lambda \sim G(1, 0.0005) (media 2 000).
+     Tiempo: ~700 s por cadena, en paralelo.
+
+10.2 Convergencia con la previa vaga: todos los R-hat < 1.01 (lambda
+     1.0007, ESS 2 379; Sigma ESS 456-949; Omega ESS 1 804-2 368).
+     Aceptación: MH de lambda 35-36%; movimiento conjunto 60-62% (antes
+     ~42%: con la previa vaga la cresta es todavía más plana).
+
+10.3 Resultados (media e IC 95%, 3 cadenas juntas):
+                     G(1, 0.01)                      G(1, 0.0005)
+    lambda      1 301  (920, 1 796)             3 529  (1 804, 6 570)
+    Omega_RR    0.0693 (0.0483, 0.0963)         0.0283 (0.0135, 0.0498)
+    Omega_GG    0.2393 (0.1624, 0.3384)         0.0979 (0.0462, 0.1763)
+    Omega_BB    0.1158 (0.0784, 0.1634)         0.0470 (0.0223, 0.0843)
+    lambda*Omega_RR   87.6 (77.9, 98.7)          89.6 (79.5, 101.2)
+    lambda*Omega_GG  302.5 (255.7, 359.0)       310.0 (261.3, 369.3)
+    lambda*Omega_BB  146.3 (125.5, 171.0)       148.8 (127.4, 174.3)
+    Sigma_RR    0.00528 (0.00491, 0.00565)      0.00530 (0.00493, 0.00568)
+    Sigma_GG    0.00653 (0.00618, 0.00688)      0.00654 (0.00619, 0.00689)
+    Sigma_BB    0.00512 (0.00475, 0.00548)      0.00512 (0.00476, 0.00549)
+  ECM de la restauración (media posterior de X frente a la original):
+                    R          G          B          total
+    contaminada   0.010074   0.010015   0.010108   0.010066
+    G(1, 0.01)    0.004357   0.003761   0.004566   0.004228
+    G(1, 0.0005)  0.004343   0.003759   0.004562   0.004222
+  Diferencia máxima entre las dos restauraciones (en todos los píxeles y
+  canales): 0.0012 (en escala [0, 1], invisible).
+
+10.4 Lectura:
+  - lambda y Omega, por separado, dependen fuertemente de la previa: lambda
+    se multiplica por 2.7 y Omega se divide por ~2.45, en la misma
+    proporción (Omega_RR: 0.0693 -> 0.0283, razón 0.408 \approx 1301/3529 = 0.369).
+  - El producto lambda*Omega (la precisión de las diferencias entre
+    vecinos) cambia solo 2-3%, con IC casi idénticos. Sigma no cambia.
+    La restauración es la misma (ECM 0.004228 vs 0.004222).
+  - Conclusión: los datos identifican lambda*Omega, no lambda y Omega por
+    separado. Se reportan e interpretan lambda*Omega, Sigma, mu y la
+    restauración; lambda y Omega se presentan con la advertencia de que
+    dependen de la previa. Se mantiene G(1, 0.01) como análisis principal.
+
+10.5 Por qué (desarrollo paso a paso). Log-densidad condicional conjunta
+     de (\lambda, \Omega) dada X y \mu, con C = (X - 1\mu^T)^T (X - 1\mu^T) y
+     D = X^T L X (se usa L 1 = 0), y \Omega \sim W_3(\nu_\Omega, S_\Omega):
+       \ell(\lambda,\Omega) = \tfrac32 \log|I+\lambda L| + \tfrac{\nu_\Omega + P - 4}{2}\log|\Omega|
+                     - \tfrac12 \mathrm{tr}\{(S_\Omega^{-1} + C + \lambda D)\Omega\}
+                     + (a_\lambda - 1)\log\lambda - b_\lambda \lambda + cte.
+   (a) Autovalores de L en la grilla M x N: e_{kl} = (2-2\cos(\pi k/M)) + (2-2\cos(\pi l/N)),
+       k = 0..M-1, l = 0..N-1; el único nulo es e_{00} = 0. Entonces
+         \log|I+\lambda L| = \sum_{(k,l) \ne (0,0)} \log(1 + \lambda e_{kl}).
+   (b) Dirección de la cresta: \lambda(u) = \lambda e^{u}, \Omega(u) = \Omega e^{-u}.
+       Cada término cambia así:
+         \lambda D \Omega                 -> invariante
+         \tfrac{\nu_\Omega+P-4}{2}\log|\Omega|   -> + \tfrac{\nu_\Omega+P-4}{2}(-3u)        (|\Omega e^{-u}| = e^{-3u}|\Omega|)
+         -\tfrac12\mathrm{tr}\{(S_\Omega^{-1}+C)\Omega\}  -> multiplicado por e^{-u}
+         -b_\lambda\lambda                 -> -b_\lambda \lambda e^{u}
+   (c) Derivada en u = 0 (con a_\lambda = 1):
+         \frac{d\ell}{du} = \tfrac32 \sum_{k\ne 0} \frac{\lambda e_k}{1+\lambda e_k} - \tfrac32(\nu_\Omega + P - 4)
+                      + \tfrac12 \mathrm{tr}\{(S_\Omega^{-1}+C)\Omega\} - b_\lambda\lambda.
+   (d) Usando \frac{\lambda e_k}{1+\lambda e_k} = 1 - \frac{1}{1+\lambda e_k} y que hay P - 1 autovalores no nulos:
+         \tfrac32 \sum_{k\ne 0} \frac{\lambda e_k}{1+\lambda e_k} = \tfrac32 (P-1) - \tfrac32 \sum_{k\ne 0} \frac{1}{1+\lambda e_k}.
+   (e) Sustituyendo, los términos de orden P se cancelan (\tfrac32 (P-1) - \tfrac32 P = -\tfrac32):
+         \frac{d\ell}{du} = -\tfrac32(\nu_\Omega - 3) - \tfrac32 \sum_{k\ne 0} \frac{1}{1+\lambda e_k}
+                      + \tfrac12 \mathrm{tr}(S_\Omega^{-1}\Omega) + \tfrac12 \mathrm{tr}(C\Omega) - b_\lambda \lambda.
+   (f) Interpretación: a lo largo de la cresta, la información de los
+       P = 16 384 píxeles se cancela; solo quedan términos de orden 1-10
+       que vienen de (i) las frecuencias más bajas, donde \lambda e_k no es
+       grande frente a 1, y (ii) la dispersión de la imagen alrededor de \mu
+       (tr(C\Omega), parte "I" de I + \lambda L). Para \lambda grande, I + \lambda L \approx \lambda L
+       y el modelo se acerca al GMRF intrínseco con precisión (\lambda L) \otimes \Omega,
+       que depende solo de \lambda\Omega.
+   (g) Valores numéricos aproximados (grilla 128 x 128; tr(C\Omega) con una
+       muestra de X de la cadena c2 y la media posterior de \Omega):
+                                    G(1, 0.01), \lambda = 1301   G(1, 0.0005), \lambda = 3529
+         \tfrac32 \sum 1/(1+\lambda e_k)        17.5                       7.0
+         \tfrac12 tr(C\Omega)                35.8                    ~13.2 (x 0.41)
+         b_\lambda \lambda                      13.0                       1.8
+       El término de la previa (b_\lambda\lambda) es del mismo orden que los
+       términos de los datos, por eso la previa mueve el punto de equilibrio
+       de la cresta. (Comprobación: como la transformación tiene jacobiano
+       e^{-5u}, en la posterior E[d\ell/du] = 5; con los valores de la tabla
+       queda ~4.0 y ~3.0, consistente dada la aproximación con una sola
+       muestra de X.)
+
+Referencias adicionales (APA):
+  Green, P. J. (1995). Reversible jump Markov chain Monte Carlo computation
+    and Bayesian model determination. Biometrika, 82(4), 711-732.
+  Rue, H., & Held, L. (2005). Gaussian Markov random fields: Theory and
+    applications. Chapman & Hall/CRC.
